@@ -8,12 +8,14 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +42,18 @@ const (
 	smokeLimit = 3 * time.Minute
 	// maxJobText caps the text that a finished job keeps.
 	maxJobText = 64 << 10
+	// closeWait is how long Close waits for the job in the background to return.
+	closeWait = 10 * time.Second
+	// ticketTTL is how long the address of a report can be opened, and maxTickets how many may wait.
+	ticketTTL  = time.Minute
+	maxTickets = 32
+
+	// reportCSP is the policy of a report that is shown in the frame. The report is a file that a run wrote
+	// with its own style element and no script, so it may use inline styles and data: images and nothing
+	// else: no script, no connection, no frame, and no form. It is a policy of the document itself, which a
+	// frame that is made from srcdoc or a blob: address could not have, because those inherit the policy of
+	// the page, whose style-src is 'self'.
+	reportCSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; sandbox; frame-ancestors 'self'"
 )
 
 // ControlDeps are the sub-backends of the unified control center (semar studio). Each one is optional: a
@@ -266,11 +280,27 @@ type jobState struct {
 type controlState struct {
 	pmu   sync.Mutex
 	proxy *ProxyHandle
-	saved *ProxySaved
+	// proxyClosed is true when a save closed the session and then failed: the entries are kept, so that
+	// the save can be tried again, and the proxy no longer takes requests.
+	proxyClosed bool
+	saved       *ProxySaved
 
-	jmu    sync.Mutex
-	job    jobState
-	cancel context.CancelFunc
+	jmu     sync.Mutex
+	job     jobState
+	cancel  context.CancelFunc
+	closed  bool
+	editing int
+	// jobs counts what runs in the slot, so that Close can wait for it.
+	jobs sync.WaitGroup
+
+	tmu     sync.Mutex
+	tickets map[string]reportTicket
+}
+
+// reportTicket is a one-use address of the report of a run.
+type reportTicket struct {
+	runID   string
+	expires time.Time
 }
 
 func notHere(w http.ResponseWriter) {
@@ -368,14 +398,14 @@ func (s *Server) controlRoutes(api *http.ServeMux) {
 	handle("/api/config/service", map[string]http.HandlerFunc{"POST": post(s, c.AddService != nil, false,
 		func(r *ServiceRequest) error { return idcheck.Check("service name", r.Name) },
 		func(ctx context.Context, r ServiceRequest) (ConfigResult, error) { return c.AddService(ctx, r) })})
-	handle("/api/config/env", map[string]http.HandlerFunc{"POST": post(s, c.AddEnv != nil, false,
+	handle("/api/config/env", map[string]http.HandlerFunc{"POST": s.exclusive(post(s, c.AddEnv != nil, false,
 		func(r *EnvRequest) error { return idcheck.Check("environment name", r.Name) },
-		func(ctx context.Context, r EnvRequest) (ConfigResult, error) { return c.AddEnv(ctx, r) })})
-	handle("/api/config/account", map[string]http.HandlerFunc{"POST": post(s, c.AddAccount != nil, false,
+		func(ctx context.Context, r EnvRequest) (ConfigResult, error) { return c.AddEnv(ctx, r) }))})
+	handle("/api/config/account", map[string]http.HandlerFunc{"POST": s.exclusive(post(s, c.AddAccount != nil, false,
 		func(r *AccountRequest) error { return idcheck.Check("auth profile name", r.Name) },
-		func(ctx context.Context, r AccountRequest) (ConfigResult, error) { return c.AddAccount(ctx, r) })})
+		func(ctx context.Context, r AccountRequest) (ConfigResult, error) { return c.AddAccount(ctx, r) }))})
 	handle("/api/auth/keys", map[string]http.HandlerFunc{"GET": s.getAuthKeys})
-	handle("/api/auth/key", map[string]http.HandlerFunc{"POST": s.postAuthKey, "DELETE": s.deleteAuthKey})
+	handle("/api/auth/key", map[string]http.HandlerFunc{"POST": s.exclusive(s.postAuthKey), "DELETE": s.exclusive(s.deleteAuthKey)})
 	handle("/api/mcp/install", map[string]http.HandlerFunc{"POST": post(s, c.MCPInstall != nil, false,
 		func(r *MCPInstallRequest) error {
 			if r.Client == "" {
@@ -406,12 +436,13 @@ func (s *Server) controlRoutes(api *http.ServeMux) {
 	handle("/api/run/status", map[string]http.HandlerFunc{"GET": s.getRunStatus})
 	handle("/api/smoke/run", map[string]http.HandlerFunc{"POST": s.postSmoke})
 	handle("/api/repair/{runId}", map[string]http.HandlerFunc{"GET": s.getRepair})
-	handle("/api/repair/{runId}/apply", map[string]http.HandlerFunc{"POST": s.postRepairApply})
+	handle("/api/repair/{runId}/apply", map[string]http.HandlerFunc{"POST": s.exclusive(s.postRepairApply)})
 
 	// Reports.
 	handle("/api/runs", map[string]http.HandlerFunc{"GET": s.getRuns})
 	handle("/api/runs/{runId}/summary", map[string]http.HandlerFunc{"GET": s.getRunSummary})
 	handle("/api/runs/{runId}/report.html", map[string]http.HandlerFunc{"GET": s.getRunReport})
+	handle("/api/runs/{runId}/report-ticket", map[string]http.HandlerFunc{"POST": s.postReportTicket})
 }
 
 // closeControl ends what the control center started: the proxy, and the job in the background.
@@ -420,10 +451,18 @@ func (s *Server) closeControl() {
 		return
 	}
 	s.ctl.jmu.Lock()
+	s.ctl.closed = true
 	if s.ctl.cancel != nil {
 		s.ctl.cancel()
 	}
 	s.ctl.jmu.Unlock()
+	// A job that was cancelled is given a moment to let go of the device and the browser profile.
+	waited := make(chan struct{})
+	go func() { s.ctl.jobs.Wait(); close(waited) }()
+	select {
+	case <-waited:
+	case <-time.After(closeWait):
+	}
 	s.ctl.pmu.Lock()
 	h := s.ctl.proxy
 	s.ctl.proxy = nil
@@ -556,30 +595,52 @@ func (s *Server) deleteAuthKey(w http.ResponseWriter, r *http.Request) {
 
 // --- the API proxy ---
 
-type proxyView struct {
-	Running bool           `json:"running"`
-	Addr    string         `json:"addr,omitempty"`
-	Target  string         `json:"target,omitempty"`
-	Service string         `json:"service,omitempty"`
-	Entries []apirec.Entry `json:"entries"`
-	Saved   *ProxySaved    `json:"saved,omitempty"`
+// entryView is a captured call as the page lists it. The bodies stay on the server: the page needs only a
+// line for each, and a full copy of every call would be sent on every poll.
+type entryView struct {
+	ID         int    `json:"id"`
+	Method     string `json:"method"`
+	Path       string `json:"path"`
+	Status     int    `json:"status"`
+	DurationMS int64  `json:"durationMs"`
 }
 
-func (s *Server) proxyView() proxyView {
-	v := proxyView{Entries: []apirec.Entry{}, Saved: s.ctl.saved}
-	if h := s.ctl.proxy; h != nil && h.Session != nil {
-		v.Running, v.Addr, v.Target, v.Service = true, h.Session.Addr(), h.Target, h.Service
-		if e := h.Session.Entries(); e != nil {
-			v.Entries = e
-		}
+type proxyView struct {
+	Running bool        `json:"running"`
+	Addr    string      `json:"addr,omitempty"`
+	Target  string      `json:"target,omitempty"`
+	Service string      `json:"service,omitempty"`
+	Entries []entryView `json:"entries"`
+	Saved   *ProxySaved `json:"saved,omitempty"`
+}
+
+// viewOf draws the proxy. It is called with no lock held: the session has a lock of its own, and a copy of
+// the entries must not keep the state of the studio waiting.
+func viewOf(h *ProxyHandle, closed bool, saved *ProxySaved) proxyView {
+	v := proxyView{Entries: []entryView{}, Saved: saved}
+	if h == nil || h.Session == nil {
+		return v
+	}
+	v.Target, v.Service = h.Target, h.Service
+	if !closed {
+		v.Running, v.Addr = true, h.Session.Addr()
+	}
+	for _, e := range h.Session.Entries() {
+		v.Entries = append(v.Entries, entryView{ID: e.ID, Method: e.Method, Path: e.Path, Status: e.Status, DurationMS: e.DurationMS})
 	}
 	return v
 }
 
-func (s *Server) getProxyState(w http.ResponseWriter, r *http.Request) {
+// proxySnapshot reads the state of the proxy under its lock.
+func (s *Server) proxySnapshot() (*ProxyHandle, bool, *ProxySaved) {
 	s.ctl.pmu.Lock()
 	defer s.ctl.pmu.Unlock()
-	reply(w, http.StatusOK, s.proxyView())
+	return s.ctl.proxy, s.ctl.proxyClosed, s.ctl.saved
+}
+
+func (s *Server) getProxyState(w http.ResponseWriter, r *http.Request) {
+	h, closed, saved := s.proxySnapshot()
+	reply(w, http.StatusOK, viewOf(h, closed, saved))
 }
 
 func (s *Server) postProxyStart(w http.ResponseWriter, r *http.Request) {
@@ -596,31 +657,35 @@ func (s *Server) postProxyStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.ctl.pmu.Lock()
-	defer s.ctl.pmu.Unlock()
 	if s.ctl.proxy != nil {
+		s.ctl.pmu.Unlock()
 		localhttp.Fail(w, http.StatusConflict, "A proxy is running already: stop it first.")
 		return
 	}
 	h, err := s.d.Control.NewProxy(req)
 	if err != nil {
+		s.ctl.pmu.Unlock()
 		localhttp.Fail(w, http.StatusBadRequest, text(err))
 		return
 	}
 	if h == nil || h.Session == nil {
+		s.ctl.pmu.Unlock()
 		localhttp.Fail(w, http.StatusInternalServerError, "The proxy could not be made.")
 		return
 	}
 	if err := h.Session.Start(s.base); err != nil {
+		s.ctl.pmu.Unlock()
 		localhttp.Fail(w, http.StatusBadRequest, text(err))
 		return
 	}
-	s.ctl.proxy, s.ctl.saved = h, nil
-	reply(w, http.StatusOK, s.proxyView())
+	s.ctl.proxy, s.ctl.proxyClosed, s.ctl.saved = h, false, nil
+	s.ctl.pmu.Unlock()
+	reply(w, http.StatusOK, viewOf(h, false, nil))
 }
 
 func (s *Server) stopProxyLocked() {
 	h := s.ctl.proxy
-	s.ctl.proxy = nil
+	s.ctl.proxy, s.ctl.proxyClosed = nil, false
 	if h == nil || h.Session == nil {
 		return
 	}
@@ -635,9 +700,10 @@ func (s *Server) postProxyStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.ctl.pmu.Lock()
-	defer s.ctl.pmu.Unlock()
 	s.stopProxyLocked()
-	reply(w, http.StatusOK, s.proxyView())
+	saved := s.ctl.saved
+	s.ctl.pmu.Unlock()
+	reply(w, http.StatusOK, viewOf(nil, false, saved))
 }
 
 func (s *Server) deleteProxyEntry(w http.ResponseWriter, r *http.Request) {
@@ -645,18 +711,34 @@ func (s *Server) deleteProxyEntry(w http.ResponseWriter, r *http.Request) {
 	if !localhttp.Decode(w, r, &none, true, maxBody) {
 		return
 	}
-	var id int
-	if _, err := fmt.Sscanf(r.PathValue("index"), "%d", &id); err != nil || id < 0 {
+	id, ok := parseIndex(r.PathValue("index"))
+	if !ok {
 		localhttp.Fail(w, http.StatusBadRequest, "The entry number is not a number.")
 		return
 	}
 	s.ctl.pmu.Lock()
-	defer s.ctl.pmu.Unlock()
-	if s.ctl.proxy == nil || !s.ctl.proxy.Session.DeleteEntry(id) {
+	h, closed, saved := s.ctl.proxy, s.ctl.proxyClosed, s.ctl.saved
+	if h == nil || !h.Session.DeleteEntry(id) {
+		s.ctl.pmu.Unlock()
 		localhttp.Fail(w, http.StatusNotFound, "There is no such entry.")
 		return
 	}
-	reply(w, http.StatusOK, s.proxyView())
+	s.ctl.pmu.Unlock()
+	reply(w, http.StatusOK, viewOf(h, closed, saved))
+}
+
+// parseIndex reads an entry number: digits only, so that "12abc", "+5", "-1", and " 7" are refused.
+func parseIndex(v string) (int, bool) {
+	if v == "" || len(v) > 9 {
+		return 0, false
+	}
+	for _, c := range v {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(v)
+	return n, err == nil
 }
 
 func (s *Server) postProxySave(w http.ResponseWriter, r *http.Request) {
@@ -677,9 +759,9 @@ func (s *Server) postProxySave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.ctl.pmu.Lock()
-	defer s.ctl.pmu.Unlock()
 	h := s.ctl.proxy
 	if h == nil {
+		s.ctl.pmu.Unlock()
 		localhttp.Fail(w, http.StatusConflict, "No proxy is running: start one and send some requests first.")
 		return
 	}
@@ -689,44 +771,96 @@ func (s *Server) postProxySave(w http.ResponseWriter, r *http.Request) {
 	_ = h.Session.Close(ctx)
 	saved, err := s.d.Control.SaveProxy(ctx, h, req)
 	if err != nil {
+		// The session is closed now, but the calls are kept, so that the save can be tried again. The
+		// state says that the proxy no longer runs.
+		s.ctl.proxyClosed = true
+		s.ctl.pmu.Unlock()
 		localhttp.Fail(w, http.StatusBadRequest, text(err))
 		return
 	}
 	if saved.Files == nil {
 		saved.Files = []string{}
 	}
-	s.ctl.proxy, s.ctl.saved = nil, &saved
-	reply(w, http.StatusOK, s.proxyView())
+	s.ctl.proxy, s.ctl.proxyClosed, s.ctl.saved = nil, false, &saved
+	s.ctl.pmu.Unlock()
+	reply(w, http.StatusOK, viewOf(nil, false, &saved))
 }
 
 // --- jobs: a run, or a Chrome recording ---
 
-func (s *Server) startJob(w http.ResponseWriter, kind string, f func(ctx context.Context) (jobState, error)) {
+// beginJob takes the one slot, or says why it cannot. The caller must call the function that it returns
+// when the work is over, even when the work failed. With restore, the state that was there before comes
+// back, which is for a call that gives its answer at once and leaves nothing to look at.
+func (s *Server) beginJob(kind string, restore bool) (ctx context.Context, end func(jobState, error), started jobState, refused string) {
 	s.ctl.jmu.Lock()
 	defer s.ctl.jmu.Unlock()
-	if s.ctl.job.State == "running" {
-		localhttp.Fail(w, http.StatusConflict, "Something is running already ("+s.ctl.job.Kind+"): wait for it to end.")
-		return
+	switch {
+	case s.ctl.closed:
+		return nil, nil, jobState{}, "The studio is closing."
+	case s.ctl.job.State == "running":
+		return nil, nil, jobState{}, "Something is running already (" + s.ctl.job.Kind + "): wait for it to end."
+	case s.ctl.editing > 0:
+		return nil, nil, jobState{}, "The configuration is being changed: try again in a moment."
 	}
 	ctx, cancel := context.WithCancel(s.base)
+	prev := s.ctl.job
 	now := time.Now()
 	s.ctl.job = jobState{Kind: kind, State: "running", StartedAt: &now}
 	s.ctl.cancel = cancel
-	go func() {
+	s.ctl.jobs.Add(1)
+	end = func(res jobState, err error) {
+		defer s.ctl.jobs.Done()
 		defer cancel()
-		res, err := f(ctx)
-		end := time.Now()
+		endAt := time.Now()
 		s.ctl.jmu.Lock()
 		defer s.ctl.jmu.Unlock()
-		res.Kind, res.StartedAt, res.EndedAt = kind, &now, &end
+		if restore {
+			s.ctl.job = prev
+			return
+		}
+		res.Kind, res.StartedAt, res.EndedAt = kind, &now, &endAt
 		res.Summary = capText(res.Summary, maxJobText)
 		res.State = "done"
 		if err != nil {
 			res.State, res.Error = "failed", text(err)
 		}
 		s.ctl.job = res
+	}
+	return ctx, end, s.ctl.job, ""
+}
+
+func (s *Server) startJob(w http.ResponseWriter, kind string, f func(ctx context.Context) (jobState, error)) {
+	ctx, end, started, refused := s.beginJob(kind, false)
+	if refused != "" {
+		localhttp.Fail(w, http.StatusConflict, refused)
+		return
+	}
+	go func() {
+		res, err := f(ctx)
+		end(res, err)
 	}()
-	reply(w, http.StatusAccepted, s.ctl.job)
+	reply(w, http.StatusAccepted, started)
+}
+
+// exclusive refuses a change of the configuration or of a screens file while a job runs, and keeps a job
+// from starting while the change is made.
+func (s *Server) exclusive(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.ctl.jmu.Lock()
+		if kind := s.ctl.job.Kind; s.ctl.job.State == "running" {
+			s.ctl.jmu.Unlock()
+			localhttp.Fail(w, http.StatusConflict, "A run is in progress ("+kind+"): make this change when it ends.")
+			return
+		}
+		s.ctl.editing++
+		s.ctl.jmu.Unlock()
+		defer func() {
+			s.ctl.jmu.Lock()
+			s.ctl.editing--
+			s.ctl.jmu.Unlock()
+		}()
+		next(w, r)
+	}
 }
 
 func (s *Server) getRunStatus(w http.ResponseWriter, r *http.Request) {
@@ -832,16 +966,27 @@ func (s *Server) postSmoke(w http.ResponseWriter, r *http.Request) {
 			err = errors.New("maxTime is a duration such as 500ms or 2s, up to 1m")
 		}
 	}
-	if err == nil && (len(req.BaseURL) > 2048 || len(req.Spec) > 2048) {
-		err = errors.New("the address or the spec is too long")
+	if err == nil {
+		err = checkBaseURL(req.BaseURL)
+	}
+	if err == nil {
+		err = s.checkSpec(req.Spec)
 	}
 	if err != nil {
 		localhttp.Fail(w, http.StatusBadRequest, text(err))
 		return
 	}
-	ctx, cancel := context.WithTimeout(s.base, smokeLimit)
+	// A smoke run takes the slot of the jobs, so that it never runs beside a run on the same services. It
+	// answers at once with its result, and leaves the state of the last job as it was.
+	jctx, end, _, refused := s.beginJob("smoke", true)
+	if refused != "" {
+		localhttp.Fail(w, http.StatusConflict, refused)
+		return
+	}
+	ctx, cancel := context.WithTimeout(jctx, smokeLimit)
 	defer cancel()
 	sum, err := s.d.Control.Smoke(ctx, req)
+	end(jobState{}, err)
 	if err != nil {
 		localhttp.Fail(w, http.StatusBadRequest, text(err))
 		return
@@ -850,6 +995,35 @@ func (s *Server) postSmoke(w http.ResponseWriter, r *http.Request) {
 		sum.Results = []smoke.OpResult{}
 	}
 	reply(w, http.StatusOK, sum)
+}
+
+// checkBaseURL accepts an empty address, or an http or https address with a host.
+func checkBaseURL(v string) error {
+	if v == "" {
+		return nil
+	}
+	if len(v) > 2048 {
+		return errors.New("the address is too long")
+	}
+	u, err := url.Parse(v)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("the base URL must be an http or https address with a host, such as http://127.0.0.1:8080")
+	}
+	return nil
+}
+
+// checkSpec accepts an empty spec (the command looks for one), or exactly one of the specs that the
+// catalog lists. A spec is read from the disk or the network, so the page may not name anything else.
+func (s *Server) checkSpec(v string) error {
+	if v == "" {
+		return nil
+	}
+	if s.d.Control.Catalog != nil {
+		if cat, _ := s.d.Control.Catalog(); slices.Contains(cat.Specs, v) {
+			return nil
+		}
+	}
+	return errors.New("the spec must be one that the catalog lists")
 }
 
 var applyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*\.[A-Za-z0-9][A-Za-z0-9_-]*=[0-9]{1,3}$`)
@@ -904,14 +1078,7 @@ func (s *Server) postRepairApply(w http.ResponseWriter, r *http.Request) {
 		localhttp.Fail(w, http.StatusBadRequest, text(err))
 		return
 	}
-	// A repair rewrites a screens file, so it waits for a run that may be reading it.
-	s.ctl.jmu.Lock()
-	busy := s.ctl.job.State == "running"
-	s.ctl.jmu.Unlock()
-	if busy {
-		localhttp.Fail(w, http.StatusConflict, "A run is in progress: apply the repair when it ends.")
-		return
-	}
+	// A repair rewrites a screens file, so the route is exclusive: it waits for a run that may be reading it.
 	out, err := s.d.Control.RepairApply(s.base, id, req.Apply)
 	if err != nil {
 		localhttp.Fail(w, http.StatusBadRequest, text(err))
@@ -1119,6 +1286,80 @@ func (s *Server) getRunReport(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(data)
+}
+
+// postReportTicket makes a one-use address for the report of a run. A frame cannot send the token, and the
+// token must stay out of every address, so the page asks for a ticket with its token and gives the frame the
+// address of the ticket: it opens once, within a minute, and shows only this report.
+func (s *Server) postReportTicket(w http.ResponseWriter, r *http.Request) {
+	var none struct{}
+	if !localhttp.Decode(w, r, &none, true, maxBody) {
+		return
+	}
+	root, id, ok := s.runRoot(w, r)
+	if !ok {
+		return
+	}
+	defer root.Close()
+	if !hasFile(root, path.Join(id, "report.html")) {
+		localhttp.Fail(w, http.StatusNotFound, "This run has no report.html.")
+		return
+	}
+	ticket, err := localhttp.NewToken()
+	if err != nil {
+		localhttp.Fail(w, http.StatusInternalServerError, "The address of the report could not be made.")
+		return
+	}
+	now := time.Now()
+	s.ctl.tmu.Lock()
+	if s.ctl.tickets == nil {
+		s.ctl.tickets = map[string]reportTicket{}
+	}
+	for k, t := range s.ctl.tickets {
+		if now.After(t.expires) {
+			delete(s.ctl.tickets, k)
+		}
+	}
+	if len(s.ctl.tickets) >= maxTickets {
+		s.ctl.tmu.Unlock()
+		localhttp.Fail(w, http.StatusTooManyRequests, "Too many reports are waiting to open: try again in a moment.")
+		return
+	}
+	s.ctl.tickets[ticket] = reportTicket{runID: id, expires: now.Add(ticketTTL)}
+	s.ctl.tmu.Unlock()
+	reply(w, http.StatusOK, struct {
+		URL string `json:"url"`
+	}{"/report/" + ticket})
+}
+
+// serveReport answers a ticket with the report, once. It has no token: the ticket is the right to open one
+// report, and the answer carries a policy of its own that allows styles and nothing that runs.
+func (s *Server) serveReport(w http.ResponseWriter, r *http.Request) {
+	ticket := r.PathValue("ticket")
+	s.ctl.tmu.Lock()
+	t, ok := s.ctl.tickets[ticket]
+	delete(s.ctl.tickets, ticket)
+	s.ctl.tmu.Unlock()
+	if !ok || time.Now().After(t.expires) {
+		http.Error(w, "This address has been used or has expired. Open the report again from the Reports tab.", http.StatusNotFound)
+		return
+	}
+	root, err := s.openRuns()
+	if err != nil {
+		http.Error(w, "There is no such run.", http.StatusNotFound)
+		return
+	}
+	defer root.Close()
+	data, err := readIn(root, path.Join(t.runID, "report.html"), maxRunFile)
+	if err != nil {
+		http.Error(w, "This run has no report.html.", http.StatusNotFound)
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Content-Security-Policy", reportCSP)
+	h.Set("X-Frame-Options", "SAMEORIGIN")
 	_, _ = w.Write(data)
 }
 

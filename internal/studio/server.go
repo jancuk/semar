@@ -195,8 +195,12 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("/app.js", localhttp.Allow(map[string]http.HandlerFunc{"GET": page("app.js")}))
 	mux.Handle("/style.css", localhttp.Allow(map[string]http.HandlerFunc{"GET": page("style.css")}))
 	mux.Handle("/live.js", localhttp.Allow(map[string]http.HandlerFunc{"GET": page("live.js")}))
+	csp := localhttp.CSP
 	if s.d.Control != nil {
 		mux.Handle("/control.js", localhttp.Allow(map[string]http.HandlerFunc{"GET": page("control.js")}))
+		mux.Handle("/report/{ticket}", localhttp.Allow(map[string]http.HandlerFunc{"GET": s.serveReport}))
+		// The page frames a report that has its own policy; no other frame is allowed.
+		csp += "; frame-src 'self'"
 	}
 
 	api := http.NewServeMux()
@@ -218,7 +222,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Not found.", http.StatusNotFound)
 	})
-	return localhttp.GuardAll("studio", localhttp.CSP, mux)
+	return localhttp.GuardAll("studio", csp, mux)
 }
 
 // recordingRoutes registers the calls that record. With a live host, each one that acts on the device or

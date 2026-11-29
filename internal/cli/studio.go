@@ -215,7 +215,11 @@ func relTo(repo, p string) string {
 	return filepath.Base(p)
 }
 
+// The edits of the configuration and of the secrets take the lock of the workflow backend, which addService
+// (InitService), a run, and a repair already hold, so that no two of them write the same file at once.
 func (c *studioControl) addEnv(_ context.Context, r studio.EnvRequest) (studio.ConfigResult, error) {
+	c.wf.mu.Lock()
+	defer c.wf.mu.Unlock()
 	if r.Kind == "" {
 		r.Kind = config.KindTest
 	}
@@ -231,6 +235,8 @@ func (c *studioControl) addEnv(_ context.Context, r studio.EnvRequest) (studio.C
 }
 
 func (c *studioControl) addAccount(_ context.Context, r studio.AccountRequest) (studio.ConfigResult, error) {
+	c.wf.mu.Lock()
+	defer c.wf.mu.Unlock()
 	spec := config.AccountSpec{Description: r.Description, Header: r.AuthHeader, Value: r.AuthValue, TokenEnv: r.TokenEnv, NoToken: r.NoToken}
 	if spec.Header == "" {
 		spec.Header = defaultAuthHeader
@@ -292,6 +298,8 @@ func (c *studioControl) authKeys() ([]studio.AuthKey, error) {
 }
 
 func (c *studioControl) authSet(name, value string) error {
+	c.wf.mu.Lock()
+	defer c.wf.mu.Unlock()
 	if err := validateSecretEnvName(name); err != nil {
 		return err
 	}
@@ -312,6 +320,8 @@ func (c *studioControl) authSet(name, value string) error {
 }
 
 func (c *studioControl) authRemove(name string) error {
+	c.wf.mu.Lock()
+	defer c.wf.mu.Unlock()
 	if err := validateSecretEnvName(name); err != nil {
 		return err
 	}
@@ -538,7 +548,7 @@ func (c *studioControl) run(ctx context.Context, r studio.RunRequest) (studio.Ru
 }
 
 func (c *studioControl) smoke(ctx context.Context, r studio.SmokeRequest) (smoke.Summary, error) {
-	f := smokeFlags{spec: r.Spec, env: r.Env, allowWrites: r.AllowWrites, jsonOut: true, dir: c.repo}
+	f := smokeFlags{spec: c.specPath(r.Spec), env: r.Env, allowWrites: r.AllowWrites, jsonOut: true, dir: c.repo}
 	if f.env == "" {
 		f.env = c.envArg
 	}
@@ -565,6 +575,15 @@ func (c *studioControl) smoke(ctx context.Context, r studio.SmokeRequest) (smoke
 		return sum, errors.New("the smoke result was not understood")
 	}
 	return sum, nil
+}
+
+// specPath makes the spec of a request, which is a path below the repository as the catalog lists it, a
+// path that is right wherever the command was started (semar studio --dir other). An address is kept.
+func (c *studioControl) specPath(spec string) string {
+	if spec == "" || filepath.IsAbs(spec) || strings.HasPrefix(spec, "http://") || strings.HasPrefix(spec, "https://") {
+		return spec
+	}
+	return filepath.Join(c.repo, filepath.FromSlash(spec))
 }
 
 func (c *studioControl) repairList(ctx context.Context, runID string) (string, error) {

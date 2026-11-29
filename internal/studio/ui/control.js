@@ -528,9 +528,13 @@
       ])));
     }
 
+    let openSeq = 0;
     async function open(run) {
+      // Two clicks in a row: only the answers of the last one are drawn.
+      const mine = ++openSeq;
       clear(detail);
       const s = await api('GET', '/api/runs/' + encodeURIComponent(run.id) + '/summary');
+      if (mine !== openSeq) return;
       const out = h('div', { class: 'ctl-note' });
       detail.append(h('h2', { text: 'Run ' + run.id }));
       if (s.ok && s.data.summary) detail.append(h('pre', { class: 'ctl-pre', text: s.data.summary, tabindex: '0' }));
@@ -547,10 +551,13 @@
           type: 'button', class: 'btn', text: 'Repair locators', onclick: () => { panels.run.setRepair(run.id); select('run'); },
         })), out);
       if (run.hasHtml) {
-        const r = await fetchText('/api/runs/' + encodeURIComponent(run.id) + '/report.html');
-        if (r.ok) {
-          // sandbox="" runs no script and gives the report no origin: it is only a picture of the report.
-          detail.append(h('iframe', { class: 'ctl-report', sandbox: '', srcdoc: r.text, title: 'Report of run ' + run.id }));
+        // The frame cannot send the token and the token stays out of every address, so the server gives a
+        // one-use address. The report comes with a policy of its own that allows styles and no script, and
+        // sandbox="" gives it no origin: it is only a picture of the report.
+        const r = await api('POST', '/api/runs/' + encodeURIComponent(run.id) + '/report-ticket', {});
+        if (mine !== openSeq) return;
+        if (r.ok && typeof r.data.url === 'string' && r.data.url.startsWith('/report/')) {
+          detail.append(h('iframe', { class: 'ctl-report', sandbox: '', src: r.data.url, title: 'Report of run ' + run.id }));
         } else {
           detail.append(h('div', { class: 'ctl-note bad', text: 'The report could not be read.' }));
         }
@@ -561,15 +568,6 @@
 
     p.append(card('Runs', h('button', { type: 'button', class: 'btn', text: 'Refresh', onclick: load }), note1, list), card('Run', detail));
     p.onShow = load;
-  }
-
-  async function fetchText(path) {
-    try {
-      const res = await fetch(path, { headers: { 'X-Semar-Token': token } });
-      return { ok: res.ok, text: res.ok ? await res.text() : '' };
-    } catch (e) {
-      return { ok: false, text: '' };
-    }
   }
 
   function download(name, b64) {

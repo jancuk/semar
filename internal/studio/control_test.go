@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -86,7 +87,7 @@ func TestControlServesItsScriptAndSaysSoInTheState(t *testing.T) {
 	if strings.Index(string(body), "control.js") > strings.Index(string(body), "live.js") {
 		t.Error("control.js must come before live.js, so that it reads the token first")
 	}
-	if code, js := r.do("GET", "/control.js", nil); code != 200 || !strings.Contains(string(js), "srcdoc") {
+	if code, js := r.do("GET", "/control.js", nil); code != 200 || !strings.Contains(string(js), "report-ticket") || strings.Contains(string(js), "srcdoc") {
 		t.Errorf("control.js = %d", code)
 	}
 	var st struct {
@@ -594,5 +595,353 @@ func TestControlProxyLifecycle(t *testing.T) {
 	if err == nil {
 		conn.Body.Close()
 		t.Error("the proxy answers after Close")
+	}
+}
+
+// get fetches an address as a frame would: no token and no JSON header.
+func (r *controlRig) get(t *testing.T, path string) (*http.Response, string) {
+	t.Helper()
+	res, err := http.Get(r.base + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b := new(strings.Builder)
+	buf := make([]byte, 4096)
+	for {
+		n, err := res.Body.Read(buf)
+		b.Write(buf[:n])
+		if err != nil {
+			break
+		}
+	}
+	return res, b.String()
+}
+
+func TestControlReportFrameHasItsOwnPolicy(t *testing.T) {
+	r := newControl(t, &studio.ControlDeps{})
+	const id = "r-20260101T000000Z-aaaa"
+	const report = "<html><head><style>p{color:red}</style></head><body><p>report</p></body></html>"
+	r.write(t, ".semar/runs/"+id+"/run.json", runJSON)
+	r.write(t, ".semar/runs/"+id+"/report.html", report)
+	r.write(t, ".semar/runs/r-20260101T000000Z-bbbb/run.json", runJSON)
+
+	// The page may frame its own address, and its styles and scripts stay on 'self'.
+	res, _ := r.get(t, "/")
+	pageCSP := res.Header.Get("Content-Security-Policy")
+	for _, want := range []string{"style-src 'self'", "script-src 'self'", "frame-src 'self'", "default-src 'none'"} {
+		if !strings.Contains(pageCSP, want) {
+			t.Errorf("page policy %q lacks %q", pageCSP, want)
+		}
+	}
+	if strings.Contains(pageCSP, "unsafe-inline") || strings.Contains(pageCSP, "blob:") {
+		t.Errorf("page policy %q is looser than it must be", pageCSP)
+	}
+
+	// A ticket needs the token, and a run that has a report.
+	if code, _ := r.do("POST", "/api/runs/"+id+"/report-ticket", "{}", func(q *http.Request) { q.Header.Del("X-Semar-Token") }); code != 403 {
+		t.Errorf("a ticket without a token = %d", code)
+	}
+	if code, _ := r.do("POST", "/api/runs/r-20260101T000000Z-bbbb/report-ticket", "{}"); code != 404 {
+		t.Errorf("a ticket of a run with no report = %d", code)
+	}
+	if code, _ := r.do("POST", "/api/runs/..%2fx/report-ticket", "{}"); code == 200 {
+		t.Error("a ticket of a bad run ID")
+	}
+	var tk struct {
+		URL string `json:"url"`
+	}
+	code, data := r.do("POST", "/api/runs/"+id+"/report-ticket", "{}")
+	decodeInto(t, data, &tk)
+	if code != 200 || !strings.HasPrefix(tk.URL, "/report/") || strings.Contains(tk.URL, r.token) {
+		t.Fatalf("ticket = %d %s", code, data)
+	}
+
+	// The frame opens it with no token, and the report has a policy of its own.
+	res, body := r.get(t, tk.URL)
+	csp := res.Header.Get("Content-Security-Policy")
+	if res.StatusCode != 200 || body != report || !strings.HasPrefix(res.Header.Get("Content-Type"), "text/html") ||
+		res.Header.Get("X-Content-Type-Options") != "nosniff" || res.Header.Get("X-Frame-Options") != "SAMEORIGIN" {
+		t.Fatalf("report = %d %v", res.StatusCode, res.Header)
+	}
+	for _, want := range []string{"default-src 'none'", "style-src 'unsafe-inline'", "sandbox", "frame-ancestors 'self'", "form-action 'none'"} {
+		if !strings.Contains(csp, want) {
+			t.Errorf("report policy %q lacks %q", csp, want)
+		}
+	}
+	if strings.Contains(csp, "script-src") || strings.Contains(csp, "allow-scripts") || strings.Contains(csp, "allow-same-origin") {
+		t.Errorf("report policy %q allows script or an origin", csp)
+	}
+	// It opens once.
+	if res, _ := r.get(t, tk.URL); res.StatusCode != 404 {
+		t.Errorf("a ticket used twice = %d", res.StatusCode)
+	}
+	if res, _ := r.get(t, "/report/"+strings.Repeat("0", 64)); res.StatusCode != 404 {
+		t.Errorf("a made-up ticket = %d", res.StatusCode)
+	}
+	// An expired or foreign Host is still refused.
+	code, data = r.do("POST", "/api/runs/"+id+"/report-ticket", "{}")
+	decodeInto(t, data, &tk)
+	req, _ := http.NewRequest("GET", r.base+tk.URL, nil)
+	req.Host = "evil.example"
+	if res, err := http.DefaultClient.Do(req); err != nil || res.StatusCode != 403 {
+		t.Errorf("a ticket with a bad Host: %v", err)
+	}
+}
+
+func TestControlSmokeChecksTheSpecAndTheAddress(t *testing.T) {
+	var got []studio.SmokeRequest
+	r := newControl(t, &studio.ControlDeps{
+		Catalog: func() (studio.Catalog, error) { return studio.Catalog{Specs: []string{"api/openapi.yaml"}}, nil },
+		Smoke: func(_ context.Context, q studio.SmokeRequest) (smoke.Summary, error) {
+			got = append(got, q)
+			return smoke.Summary{Ran: 1}, nil
+		},
+	})
+	for _, bad := range []map[string]any{
+		{"spec": "/etc/passwd"}, {"spec": "../secrets.yaml"}, {"spec": "api/other.yaml"}, {"spec": "http://169.254.169.254/spec"},
+		{"baseUrl": "/tmp/x"}, {"baseUrl": "ftp://127.0.0.1"}, {"baseUrl": "127.0.0.1:8080"}, {"baseUrl": "http://"},
+		{"baseUrl": "http://user:pw@127.0.0.1"}, {"baseUrl": "file:///etc/passwd"},
+	} {
+		if code, _ := r.do("POST", "/api/smoke/run", bad); code != 400 {
+			t.Errorf("smoke %v = %d, want 400", bad, code)
+		}
+	}
+	if len(got) != 0 {
+		t.Errorf("a refused request reached the callback: %+v", got)
+	}
+	for _, ok := range []map[string]any{{}, {"spec": "api/openapi.yaml"}, {"baseUrl": "https://127.0.0.1:8080/v1"}} {
+		if code, data := r.do("POST", "/api/smoke/run", ok); code != 200 {
+			t.Errorf("smoke %v = %d %s", ok, code, data)
+		}
+	}
+	if len(got) != 3 || got[1].Spec != "api/openapi.yaml" {
+		t.Errorf("callback got %+v", got)
+	}
+
+	// With no catalog backend no spec can be named.
+	none := newControl(t, &studio.ControlDeps{Smoke: func(context.Context, studio.SmokeRequest) (smoke.Summary, error) { return smoke.Summary{}, nil }})
+	if code, _ := none.do("POST", "/api/smoke/run", map[string]any{"spec": "api/openapi.yaml"}); code != 400 {
+		t.Errorf("a spec with no catalog = %d, want 400", code)
+	}
+}
+
+func TestControlSmokeUsesTheJobSlot(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	smokes := 0
+	r := newControl(t, &studio.ControlDeps{
+		Run: func(ctx context.Context, q studio.RunRequest) (studio.RunResult, error) {
+			entered <- struct{}{}
+			<-release
+			return studio.RunResult{Passed: true, RunID: "r-1"}, nil
+		},
+		Smoke: func(context.Context, studio.SmokeRequest) (smoke.Summary, error) {
+			smokes++
+			return smoke.Summary{}, nil
+		},
+	})
+	if code, data := r.do("POST", "/api/run/start", map[string]any{"all": true}); code != 202 {
+		t.Fatalf("start = %d %s", code, data)
+	}
+	<-entered
+	if code, _ := r.do("POST", "/api/smoke/run", map[string]any{}); code != 409 || smokes != 0 {
+		t.Errorf("smoke during a run = %d (%d calls), want 409", code, smokes)
+	}
+	close(release)
+	var st struct {
+		State string `json:"state"`
+	}
+	for i := 0; i < 500 && st.State != "done"; i++ {
+		time.Sleep(10 * time.Millisecond)
+		_, data := r.do("GET", "/api/run/status", nil)
+		decodeInto(t, data, &st)
+	}
+	if code, _ := r.do("POST", "/api/smoke/run", map[string]any{}); code != 200 || smokes != 1 {
+		t.Errorf("smoke after a run = %d (%d calls)", code, smokes)
+	}
+	// The smoke gives its answer at once and leaves the state of the run as it was.
+	_, data := r.do("GET", "/api/run/status", nil)
+	if !strings.Contains(string(data), `"runId":"r-1"`) || !strings.Contains(string(data), `"state":"done"`) {
+		t.Errorf("status after a smoke = %s", data)
+	}
+}
+
+func TestControlConfigEditsWaitForTheJob(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	var edits atomic.Int32
+	r := newControl(t, &studio.ControlDeps{
+		Run: func(ctx context.Context, q studio.RunRequest) (studio.RunResult, error) {
+			entered <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return studio.RunResult{}, nil
+		},
+		AddEnv: func(context.Context, studio.EnvRequest) (studio.ConfigResult, error) {
+			edits.Add(1)
+			return studio.ConfigResult{}, nil
+		},
+		AddAccount: func(context.Context, studio.AccountRequest) (studio.ConfigResult, error) {
+			edits.Add(1)
+			return studio.ConfigResult{}, nil
+		},
+		AuthSet:    func(string, string) error { edits.Add(1); return nil },
+		AuthRemove: func(string) error { edits.Add(1); return nil },
+	})
+	edit := func() []int {
+		var codes []int
+		for _, c := range []struct{ method, path, body string }{
+			{"POST", "/api/config/env", `{"name":"uat"}`},
+			{"POST", "/api/config/account", `{"name":"qa"}`},
+			{"POST", "/api/auth/key", `{"name":"TOKEN","value":"abcd1234"}`},
+			{"DELETE", "/api/auth/key", `{"name":"TOKEN"}`},
+		} {
+			code, _ := r.do(c.method, c.path, c.body)
+			codes = append(codes, code)
+		}
+		return codes
+	}
+	for _, c := range edit() {
+		if c != 200 {
+			t.Fatalf("an edit with no job = %d", c)
+		}
+	}
+	edits.Store(0)
+	if code, _ := r.do("POST", "/api/run/start", map[string]any{"all": true}); code != 202 {
+		t.Fatal("no run started")
+	}
+	<-entered
+	for _, c := range edit() {
+		if c != 409 {
+			t.Errorf("an edit during a run = %d, want 409", c)
+		}
+	}
+	if edits.Load() != 0 {
+		t.Errorf("%d edits reached the callbacks during a run", edits.Load())
+	}
+	close(release)
+}
+
+func TestControlCloseWaitsForTheJob(t *testing.T) {
+	entered := make(chan struct{})
+	var returned atomic.Bool
+	r := newControl(t, &studio.ControlDeps{
+		Run: func(ctx context.Context, q studio.RunRequest) (studio.RunResult, error) {
+			close(entered)
+			<-ctx.Done()
+			time.Sleep(300 * time.Millisecond) // letting go of the device takes a moment
+			returned.Store(true)
+			return studio.RunResult{}, ctx.Err()
+		},
+	})
+	if code, _ := r.do("POST", "/api/run/start", map[string]any{"all": true}); code != 202 {
+		t.Fatal("no run started")
+	}
+	<-entered
+	r.srv.Close()
+	if !returned.Load() {
+		t.Error("Close returned before the job did")
+	}
+	// A job cannot start once the studio has closed.
+	if code, _ := r.do("POST", "/api/run/start", map[string]any{"all": true}); code != 409 {
+		t.Errorf("a run after Close = %d, want 409", code)
+	}
+}
+
+func TestControlProxyStateIsASummaryAndASaveCanBeRetried(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"secretish":"response-body-marker"}`))
+	}))
+	defer upstream.Close()
+	saves := 0
+	r := newControl(t, &studio.ControlDeps{
+		NewProxy: func(q studio.ProxyStartRequest) (*studio.ProxyHandle, error) {
+			sess, err := apirec.New(apirec.Options{Target: upstream.URL, Listen: q.Listen})
+			if err != nil {
+				return nil, err
+			}
+			return &studio.ProxyHandle{Session: sess, Service: "api", Target: upstream.URL}, nil
+		},
+		SaveProxy: func(_ context.Context, h *studio.ProxyHandle, q studio.ProxySaveRequest) (studio.ProxySaved, error) {
+			saves++
+			if saves == 1 {
+				return studio.ProxySaved{}, errors.New("the scenario exists already")
+			}
+			return studio.ProxySaved{Steps: len(h.Session.Entries()), Files: []string{"a.feature"}}, nil
+		},
+	})
+	var st struct {
+		Running bool             `json:"running"`
+		Addr    string           `json:"addr"`
+		Entries []map[string]any `json:"entries"`
+	}
+	code, data := r.do("POST", "/api/proxy/start", map[string]string{})
+	decodeInto(t, data, &st)
+	if code != 200 {
+		t.Fatalf("start = %d %s", code, data)
+	}
+	req, _ := http.NewRequest("POST", st.Addr+"/orders", strings.NewReader(`{"request-body-marker":1}`))
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+
+	_, data = r.do("GET", "/api/proxy/state", nil)
+	var raw struct {
+		Entries []map[string]any `json:"entries"`
+	}
+	decodeInto(t, data, &raw)
+	if len(raw.Entries) != 1 {
+		t.Fatalf("state = %s", data)
+	}
+	for k := range raw.Entries[0] {
+		switch k {
+		case "id", "method", "path", "status", "durationMs":
+		default:
+			t.Errorf("the state lists the field %q of an entry", k)
+		}
+	}
+	if strings.Contains(string(data), "marker") || raw.Entries[0]["method"] != "POST" || raw.Entries[0]["path"] != "/orders" {
+		t.Errorf("state = %s", data)
+	}
+
+	// A save that fails closes the session, and says so, and keeps the calls.
+	if code, _ := r.do("POST", "/api/proxy/save", map[string]string{"id": "A-1"}); code != 400 {
+		t.Fatalf("a failed save = %d", code)
+	}
+	_, data = r.do("GET", "/api/proxy/state", nil)
+	st.Addr = ""
+	decodeInto(t, data, &st)
+	if st.Running || len(st.Entries) != 1 || st.Addr != "" {
+		t.Errorf("state after a failed save = %s", data)
+	}
+	if code, _ := r.do("POST", "/api/proxy/start", map[string]string{}); code != 409 {
+		t.Errorf("a new proxy beside the kept calls = %d, want 409", code)
+	}
+	code, data = r.do("POST", "/api/proxy/save", map[string]string{"id": "A-2"})
+	if code != 200 || saves != 2 || !strings.Contains(string(data), `"steps":1`) {
+		t.Errorf("the retry = %d %s", code, data)
+	}
+	// After a good save the proxy is gone, and a new one can start.
+	if code, _ := r.do("POST", "/api/proxy/start", map[string]string{}); code != 200 {
+		t.Errorf("a proxy after the save = %d", code)
+	}
+}
+
+func TestControlProxyEntryNumberIsStrict(t *testing.T) {
+	r := newControl(t, &studio.ControlDeps{})
+	for _, bad := range []string{"12abc", "+5", "-1", "1e3", "0x1", "%205", "99999999999"} {
+		if code, _ := r.do("DELETE", "/api/proxy/entries/"+bad, map[string]string{}); code != 400 {
+			t.Errorf("delete of entry %q = %d, want 400", bad, code)
+		}
+	}
+	if code, _ := r.do("DELETE", "/api/proxy/entries/12", map[string]string{}); code != 404 {
+		t.Errorf("delete of entry 12 = %d, want 404", code)
 	}
 }

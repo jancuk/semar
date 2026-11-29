@@ -164,3 +164,31 @@ func TestStudioIsHiddenAndTheHelpKeepsItsLayout(t *testing.T) {
 		t.Fatalf("studio = %v, %v", c, err)
 	}
 }
+
+func TestStudioSmokeSpecIsResolvedAgainstTheRepository(t *testing.T) {
+	c := &studioControl{repo: filepath.Join(string(filepath.Separator), "work", "other")}
+	for in, want := range map[string]string{
+		"":                     "",
+		"api/openapi.yaml":     filepath.Join(c.repo, "api", "openapi.yaml"),
+		"https://x.test/o.yml": "https://x.test/o.yml",
+	} {
+		if got := c.specPath(in); got != want {
+			t.Errorf("specPath(%q) = %q, want %q", in, got, want)
+		}
+	}
+	abs := filepath.Join(string(filepath.Separator), "abs", "o.yaml")
+	if got := c.specPath(abs); got != abs {
+		t.Errorf("specPath(%q) = %q", abs, got)
+	}
+}
+
+func TestStudioCommandRefusesASmokeSpecThatIsNotInTheCatalogAndABadAddress(t *testing.T) {
+	run, _ := startControlCenter(t, t.TempDir())
+	for _, body := range []string{
+		`{"spec":"/etc/passwd"}`, `{"spec":"../x.yaml"}`, `{"baseUrl":"/tmp/x"}`, `{"baseUrl":"file:///etc/passwd"}`,
+	} {
+		if code, out := run.call(t, "POST", "/api/smoke/run", run.token, body); code != 400 {
+			t.Errorf("smoke %s = %d %s, want 400", body, code, out)
+		}
+	}
+}
