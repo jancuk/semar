@@ -17,7 +17,6 @@ import (
 	"github.com/jancuk/semar/internal/atomicfile"
 	"github.com/jancuk/semar/internal/config"
 	"github.com/jancuk/semar/internal/engine/web"
-	"github.com/jancuk/semar/internal/secret"
 )
 
 type loginFlags struct {
@@ -252,7 +251,7 @@ func loginByItself(cmd *cobra.Command, o options, f loginFlags, cfg config.Confi
 	fmt.Fprintf(out, "Wrote the web sign-in of %s to %s.\n", account, configFileName)
 	signed, err := web.SignIn(cmd.Context(), web.SignInOptions{
 		Chrome: env.Web.Chrome, Home: home, Environment: envName, Account: account, URL: svc.BaseURL,
-		Who: who, Secrets: secret.NewEnv(o.LookupEnv), Hidden: true,
+		Who: who, Secrets: o.secrets(), Hidden: true,
 	})
 	var failed web.SignInError
 	switch {

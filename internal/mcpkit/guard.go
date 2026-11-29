@@ -17,16 +17,17 @@ import (
 type Surface string
 
 const (
-	SurfaceMobile  Surface = "mobile"
-	SurfaceWeb     Surface = "web"
-	SurfaceAPI     Surface = "api"
-	SurfaceJourney Surface = "journey"
-	SurfaceControl Surface = "control"
+	SurfaceMobile   Surface = "mobile"
+	SurfaceWeb      Surface = "web"
+	SurfaceAPI      Surface = "api"
+	SurfaceJourney  Surface = "journey"
+	SurfaceControl  Surface = "control"
+	SurfaceWorkflow Surface = "workflow"
 )
 
 func (s Surface) valid() bool {
 	switch s {
-	case SurfaceMobile, SurfaceWeb, SurfaceAPI, SurfaceJourney, SurfaceControl:
+	case SurfaceMobile, SurfaceWeb, SurfaceAPI, SurfaceJourney, SurfaceControl, SurfaceWorkflow:
 		return true
 	}
 	return false

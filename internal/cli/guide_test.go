@@ -52,6 +52,9 @@ func leafCommands(root *cobra.Command) map[string]*cobra.Command {
 			switch {
 			case removed, sub.Name() == "help", sub.Name() == "completion":
 			case sub.HasSubCommands():
+				if sub.Runnable() {
+					out[sub.CommandPath()] = sub
+				}
 				walk(sub)
 			default:
 				out[sub.CommandPath()] = sub

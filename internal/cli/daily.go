@@ -118,6 +118,9 @@ func runDaily(ctx context.Context, stdout, stderr io.Writer, o options, f runFla
 			return err
 		}
 		runs = append(runs, fin)
+		if f.done != nil {
+			f.done(fin)
+		}
 		if len(sel.scenarios) == 0 {
 			fmt.Fprintln(stdout)
 		}

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jancuk/semar/internal/build"
+	"github.com/jancuk/semar/internal/detect"
 	"github.com/jancuk/semar/internal/idcheck"
 	"github.com/jancuk/semar/internal/knowledge"
 )
@@ -58,8 +59,33 @@ func askInit(a *asker, dir string, f *initFlags, given map[string]bool, answersW
 	for _, line := range foundLines(dir) {
 		fmt.Fprintln(a.out, line)
 	}
-	addr, _ := a.ask("Address of the service in the test environment")
+	detected, _ := detect.Detect(a.ctx, dir, detect.Options{
+		FindChrome: func(string) (string, error) { return "", nil },
+		FindADB:    func(func(string) (string, bool), string) (string, error) { return "", nil },
+	})
+	if lines := detected.SummaryLines(); len(lines) > 0 {
+		fmt.Fprintf(a.out, "Found   %s\n", strings.Join(lines, "; "))
+	}
+	prompt := "Address of the service in the test environment"
+	if detected.Mobile != nil && detected.Mobile.AppPackage != "" {
+		prompt = fmt.Sprintf("Address of the service in the test environment, or Enter for Android (%s)", detected.Mobile.AppPackage)
+	}
+	addr, ok := a.ask(prompt)
+	if !ok {
+		if a.ctx.Err() != nil {
+			return a.ctx.Err()
+		}
+		return fmt.Errorf("--base-url is required: input ended before an address was given")
+	}
 	if addr == "" {
+		if detected.Mobile != nil && detected.Mobile.AppPackage != "" {
+			f.androidPackage = detected.Mobile.AppPackage
+			if len(detected.Mobile.DebugAPKs) > 0 {
+				f.androidAPK = detected.Mobile.DebugAPKs[0]
+			}
+			f.noToken = true
+			return nil
+		}
 		return fmt.Errorf("--base-url is required: the address of the service in the environment, such as https://orders.uat.example.com")
 	}
 	f.baseURL = addr
@@ -203,12 +229,13 @@ func printAskedDone(w io.Writer, f initFlags, lookup func(string) (string, bool)
 			need(env, "web password", "the account "+name)
 		}
 	}
-	if len(missing) == 0 && !f.noToken {
+	standaloneAndroid := f.baseURL == "" && f.androidPackage != ""
+	if len(missing) == 0 && (!f.noToken || standaloneAndroid) {
 		fmt.Fprintln(w, " "+initNext(f))
 		return
 	}
 	fmt.Fprintln(w)
-	if f.noToken {
+	if f.noToken && !standaloneAndroid {
 		fmt.Fprintln(w, noTokenLine)
 	}
 	for _, m := range missing {
@@ -218,8 +245,11 @@ func printAskedDone(w io.Writer, f initFlags, lookup func(string) (string, bool)
 }
 
 // initNext is the command that follows init. A web application has no token, so its tests need the
-// sign-in of semar login first.
+// sign-in of semar login first. A standalone Android app needs doctor --fix and record.
 func initNext(f initFlags) string {
+	if f.baseURL == "" && f.androidPackage != "" {
+		return "Next: semar doctor --fix, then semar record"
+	}
 	if f.noToken {
 		return "Next: semar login"
 	}

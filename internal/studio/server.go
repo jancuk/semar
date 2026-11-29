@@ -116,6 +116,9 @@ type Deps struct {
 	// hands it back. With only Live set (no Repo, Status, NewSession, or Verify) the studio serves the
 	// live page and nothing else. With both, the recording calls answer 409 while the agent owns the device.
 	Live LiveHost
+	// Control makes the studio the unified control center (semar studio): setup, record, run, and reports.
+	// It is optional, and a nil one leaves the studio as it was.
+	Control *ControlDeps
 }
 
 // Server is the studio.
@@ -131,12 +134,14 @@ type Server struct {
 	sess     *mobilerec.Session
 	service  string
 	physical bool
+
+	ctl controlState
 }
 
 // New makes a studio with a new random token.
 func New(d Deps) (*Server, error) {
 	switch {
-	case d.Live != nil && d.Repo == "" && d.Status == nil && d.NewSession == nil && d.Verify == nil:
+	case d.Live != nil && d.Control == nil && d.Repo == "" && d.Status == nil && d.NewSession == nil && d.Verify == nil:
 		// A live-only studio: it serves the live page and has no recording to start.
 	case d.Repo == "":
 		return nil, errors.New("the studio needs the repository to record in")
@@ -166,6 +171,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 
 // Close ends the session, so that the device is free, and drops its secrets. It is safe to call twice.
 func (s *Server) Close() {
+	s.closeControl()
 	s.mu.Lock()
 	sess := s.sess
 	s.sess = nil
@@ -181,10 +187,17 @@ func (s *Server) Close() {
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("/{$}", localhttp.Allow(map[string]http.HandlerFunc{"GET": page("index.html")}))
+	index := page("index.html")
+	if s.d.Control != nil {
+		index = controlIndex
+	}
+	mux.Handle("/{$}", localhttp.Allow(map[string]http.HandlerFunc{"GET": index}))
 	mux.Handle("/app.js", localhttp.Allow(map[string]http.HandlerFunc{"GET": page("app.js")}))
 	mux.Handle("/style.css", localhttp.Allow(map[string]http.HandlerFunc{"GET": page("style.css")}))
 	mux.Handle("/live.js", localhttp.Allow(map[string]http.HandlerFunc{"GET": page("live.js")}))
+	if s.d.Control != nil {
+		mux.Handle("/control.js", localhttp.Allow(map[string]http.HandlerFunc{"GET": page("control.js")}))
+	}
 
 	api := http.NewServeMux()
 	if s.d.Live != nil {
@@ -193,10 +206,15 @@ func (s *Server) routes() http.Handler {
 	if s.d.Status != nil && s.d.NewSession != nil && s.d.Verify != nil {
 		s.recordingRoutes(api)
 	}
+	command := "semar record --ui"
+	if s.d.Control != nil {
+		s.controlRoutes(api)
+		command = "semar studio"
+	}
 	api.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		localhttp.Fail(w, http.StatusNotFound, "There is no such API path.")
 	})
-	mux.Handle("/api/", localhttp.GuardAPI("studio", "semar record --ui", s.token, maxBody, api))
+	mux.Handle("/api/", localhttp.GuardAPI("studio", command, s.token, maxBody, api))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Not found.", http.StatusNotFound)
 	})
@@ -254,6 +272,9 @@ type stateReply struct {
 	Session    *sessionSummary `json:"session,omitempty"`
 	CanUndo    bool            `json:"canUndo"`
 	Physical   bool            `json:"physicalDevice"`
+	// ControlEnabled is true in the control center (semar studio), and Tab is the tab that it opens on.
+	ControlEnabled bool   `json:"controlEnabled,omitempty"`
+	Tab            string `json:"tab,omitempty"`
 }
 
 type screensReply struct {
@@ -284,6 +305,12 @@ func (s *Server) getState(w http.ResponseWriter, r *http.Request) {
 	out := stateReply{
 		Repo: filepath.Base(s.d.Repo), HasConfig: st.HasConfig, Env: st.Environment, Service: st.Service, App: st.App,
 		Services: st.Services, Problem: st.Problem, Flows: []string{}, Recordings: []Recording{}, Screens: []screensReply{},
+	}
+	if c := s.d.Control; c != nil {
+		out.ControlEnabled = true
+		if validTab(c.Tab) {
+			out.Tab = c.Tab
+		}
 	}
 	if s.d.Recordable != nil {
 		if list, err := s.d.Recordable(); err == nil && list != nil {

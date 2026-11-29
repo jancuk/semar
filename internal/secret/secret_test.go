@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/jancuk/semar/internal/keychain"
 	"github.com/jancuk/semar/internal/secret"
 )
 
@@ -149,6 +150,66 @@ func TestExpand(t *testing.T) {
 			}
 			if strings.HasPrefix(c.errText, "{{") && !strings.Contains(err.Error(), "{{secret.NAME}}") {
 				t.Errorf("err = %v, want it to show the accepted form {{secret.NAME}}", err)
+			}
+		})
+	}
+}
+
+func TestEnvWithKeychainFallbackAndPrecedence(t *testing.T) {
+	store := keychain.Memory()
+	if err := store.Set(secret.KeychainKey("API_TOKEN"), "kc-api-token"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set(secret.KeychainKey("SHARED"), "kc-shared"); err != nil {
+		t.Fatal(err)
+	}
+	vars := map[string]string{"SHARED": "env-shared", "EMPTY": ""}
+	lookup := func(k string) (string, bool) { v, ok := vars[k]; return v, ok }
+
+	r := secret.NewEnvWithKeychain(lookup, store)
+
+	// Env wins over keychain.
+	got, err := r.Resolve(context.Background(), "env:SHARED")
+	if err != nil || got != "env-shared" {
+		t.Fatalf("SHARED = %q, %v; want env-shared", got, err)
+	}
+	// Keychain fallback when env is missing.
+	got, err = r.Resolve(context.Background(), "env:API_TOKEN")
+	if err != nil || got != "kc-api-token" {
+		t.Fatalf("API_TOKEN = %q, %v; want kc-api-token", got, err)
+	}
+	// Keychain-resolved value is recorded in Loaded() for redaction.
+	if loaded := r.Loaded(); !slices.Equal(loaded, []string{"env-shared", "kc-api-token"}) {
+		t.Fatalf("Loaded() = %v", loaded)
+	}
+
+	// LookupWithKeychain reports accurate source.
+	if v, src, ok := secret.LookupWithKeychain(lookup, store, "SHARED"); !ok || v != "env-shared" || src != "env" {
+		t.Fatalf("LookupWithKeychain(SHARED) = %q, %q, %v", v, src, ok)
+	}
+	if v, src, ok := secret.LookupWithKeychain(lookup, store, "API_TOKEN"); !ok || v != "kc-api-token" || src != "keychain" {
+		t.Fatalf("LookupWithKeychain(API_TOKEN) = %q, %q, %v", v, src, ok)
+	}
+	if _, _, ok := secret.LookupWithKeychain(lookup, store, "MISSING"); ok {
+		t.Fatal("expected MISSING not found")
+	}
+
+	// SEMAR_NO_KEYCHAIN disables fallback.
+	for _, flag := range []string{"1", "true", "TRUE"} {
+		t.Run("disabled_"+flag, func(t *testing.T) {
+			noKC := func(k string) (string, bool) {
+				if k == secret.NoKeychainEnv {
+					return flag, true
+				}
+				return lookup(k)
+			}
+			r2 := secret.NewEnvWithKeychain(noKC, store)
+			if _, err := r2.Resolve(context.Background(), "env:API_TOKEN"); err == nil {
+				t.Fatalf("expected error with %s=%s", secret.NoKeychainEnv, flag)
+			}
+			// Env still works.
+			if v, err := r2.Resolve(context.Background(), "env:SHARED"); err != nil || v != "env-shared" {
+				t.Fatalf("SHARED with no-keychain = %q, %v", v, err)
 			}
 		})
 	}

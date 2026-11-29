@@ -20,6 +20,7 @@ import (
 	"github.com/jancuk/semar/internal/domain"
 	"github.com/jancuk/semar/internal/keychain"
 	"github.com/jancuk/semar/internal/provider"
+	"github.com/jancuk/semar/internal/secret"
 	"github.com/jancuk/semar/internal/userconfig"
 )
 
@@ -46,6 +47,7 @@ type options struct {
 	Home        string         // where providers.yaml and usage.jsonl live; "" is $SEMAR_HOME or ~/.config/semar
 	Keychain    keychain.Store // nil is the keychain of the operating system
 	HTTP        *http.Client   // the client of the build probe that init looks for; nil is a client that follows no redirect
+	APKBaseURL  string         // base URL for doctor --fix APK downloads; "" uses DefaultAPKBaseURL
 
 	StderrTerminal func() bool // whether standard error is a terminal that takes a status line
 	Tick           ticker      // the ticks of the progress line; nil is a real ticker
@@ -68,6 +70,11 @@ func (o options) home() (string, error) {
 		return o.Home, nil
 	}
 	return userconfig.Home(o.LookupEnv)
+}
+
+// secrets returns a secret resolver backed by environment variables with OS keychain fallback.
+func (o options) secrets() *secret.Env {
+	return secret.NewEnvWithKeychain(o.LookupEnv, o.Keychain)
 }
 
 func (o options) withDefaults() options {
@@ -205,9 +212,10 @@ func newRoot(stdout, stderr io.Writer, o options) *cobra.Command {
 	grouped(groupDaily, newInitCommand(o), newLoginCommand(o), newPlanCommand(o), newRunCommand(o), newShowCommand())
 	grouped(groupAlso, newCheckCommand(o), newRecordCommand(o), newImportCommand(o), newRmCommand(o), newLogCommand())
 	// The help shows the commands of a normal day. The others still work, and the guide describes them.
-	for _, c := range []*cobra.Command{newDeferCommand(o), newStatusCommand(o), newChangesCommand(), newExportCommand(),
+	for _, c := range []*cobra.Command{newDoctorCommand(o), newAddCommand(o), newAuthCommand(o),
+		newDeferCommand(o), newStatusCommand(o), newChangesCommand(), newExportCommand(),
 		newFixtureCommand(o), newJourneyCommand(o), newProvidersCommand(o), newDashboardCmd(o), newScenariosCommand(), newScreensCommand(o),
-		newScriptCommand(), newMCPCommand(o), version} {
+		newScriptCommand(), newMCPCommand(o), newReproCommand(o), newSmokeCommand(o), newCICommand(o), newStudioCommand(o), version} {
 		c.Hidden = true
 		root.AddCommand(c)
 	}

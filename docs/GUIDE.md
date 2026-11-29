@@ -1377,7 +1377,7 @@ A run needs `adb` and the two APKs of the UiAutomator2 server of Appium on your 
 
 **1. adb.** Semar finds `adb` in this order: the absolute path in `SEMAR_ADB_BIN`, `PATH`, `$ANDROID_HOME/platform-tools`, `$ANDROID_SDK_ROOT/platform-tools`, the folder where Android Studio installs the SDK (`~/Library/Android/sdk` on macOS, `~/Android/Sdk` on Linux), and on macOS the two folders of Homebrew. The configuration cannot name the program, because it is a file of the repository under test, and a program inside that repository is refused.
 
-**2. The server APKs.** Semar downloads nothing. The tested version is v10.6.6 of the [UiAutomator2 server](https://github.com/appium/appium-uiautomator2-server/releases/tag/v10.6.6). Download these two files and save them under the names on the right, in the `android` folder of the Semar home (`~/.config/semar/android`, or `$SEMAR_HOME/android`):
+**2. The server APKs.** `semar run` and `semar init` download nothing automatically. You can run `semar doctor --fix` to download and SHA-256-verify the pinned v10.6.6 [UiAutomator2 server](https://github.com/appium/appium-uiautomator2-server/releases/tag/v10.6.6) APKs on demand, or download these two files yourself and save them under the names on the right, in the `android` folder of the Semar home (`~/.config/semar/android`, or `$SEMAR_HOME/android`):
 
 | Release file | Save as | Size | sha256 |
 | --- | --- | --- | --- |
@@ -1789,7 +1789,7 @@ Without `.semar/semar.yaml` in `--dir`, Semar runs standalone and serves only th
 
 In a repository, Semar reads the configuration. The environment sets the hosts, the effects policy, the Android settings, and the secrets. A repository with one environment uses it. With several, name one with `--env`, or the tools that need a policy are left out. Output goes to `.semar/mcp/`, which gets a `.gitignore`. The run of the server is stored in `.semar/runs/` like any run, so `semar show` can print what the agent sent.
 
-`--surfaces` chooses the tool groups, from `mobile`, `web`, `api`, and `journey`, separated by commas. The default in a repository is every group that its configuration can serve, and `mobile` alone without one. A group that the configuration cannot serve is left out, and a line on standard error says why. The start line names the groups that are served. The web, API, and journey groups need a repository, and naming one without a repository is an error.
+`--surfaces` chooses the tool groups, from `mobile`, `web`, `api`, `journey`, and `workflow`, separated by commas. The default in a repository is every group that its configuration can serve, and `mobile` alone without one. A group that the configuration cannot serve is left out, and a line on standard error says why. The start line names the groups that are served. The `mobile` and `workflow` groups work without a repository; the `web`, `api`, and `journey` groups need a repository, and naming one alone without a repository is an error.
 
 ```bash
 semar mcp --dir . --env uat --surfaces mobile,api
@@ -2448,8 +2448,12 @@ semar init
 | Flag | Meaning |
 | --- | --- |
 | `--account <text>` | Another account as \<name>=\<ENV>: an auth profile with the same session header and the token in the environment variable ENV; repeatable |
+| `--android-apk <text>` | Path to the Android APK in the repository to install before runs |
+| `--android-package <text>` | Android application ID (e.g. com.example.shop); allows init without --base-url |
+| `--android-reset <text>` | Reset mode before each Android scenario: restart, clear, or none |
 | `--auth-header <text>` | The header that carries the session (default "Authorization") |
 | `--auth-value <text>` | The value of that header; it must hold {{secret.TOKEN}} (default "Bearer {{secret.TOKEN}}") |
+| `--auto` | Auto-detect backend, web, and Android surfaces in the repository and write .semar/semar.yaml without prompts |
 | `--base-url <text>` | The address of the service in the environment, such as https://orders.uat.example.com |
 | `--build-commit <text>` | The JSONPath of the commit in the answer of --build-url (default $.commit) |
 | `--build-url <text>` | An address on the host of --base-url that answers with the commit the service runs, such as https://orders.uat.example.com/version |
@@ -2459,6 +2463,7 @@ semar init
 | `--service <text>` | The name of the service (default: the name of the repository directory) |
 | `--token-env <text>` | The environment variable that holds the token (default "SEMAR_TOKEN") |
 | `--web-password-env <text>` | The environment variable that holds the web password of an account, as \<account>=\<ENV>; needs --web-user; repeatable |
+| `--web-start <text>` | Starting path for a web service below --base-url, such as /app |
 | `--web-user <text>` | The user that an account signs in with on the web, as \<account>=\<user>; default names the default account; needs --web-password-env; repeatable |
 
 #### `semar login`
@@ -2624,21 +2629,25 @@ semar record --ui [environment] [--port <number>] [--no-open]
 
 | Flag | Meaning |
 | --- | --- |
+| `--api` | Record an API scenario through a loopback HTTP reverse proxy (same as --surface api) |
 | `--app <text>` | The screens file to add to, .semar/screens/\<app>.yaml; the default is the name of the service |
 | `--as <text>` | The account whose browser profile and session the recording uses: an auth profile of semar.yaml |
 | `--at <number>` | The step to replay to with --resume, from 1; the default is all the steps, and new steps go after it |
 | `--covers <text>` | The use case that the scenario covers: print the command that records the link |
 | `--flow <text>` | Record a flow of this name on a device, to .semar/flows/\<name>.yaml; the only argument is then the environment |
 | `--given <text>` | Make a fixture before the window opens, as \<fixture> or \<fixture> as \<alias>; repeat for more |
+| `--listen <text>` | Loopback listen address for --api proxy recording (default 127.0.0.1:0) |
 | `--no-open` | Print the address of the studio and do not open a browser (with --ui) |
 | `--no-replay` | Do not replay the scenario once after it is written; on a device, do not verify the recording |
 | `--open <text>` | The first page, a path below the service; it may use {{variables}} of the fixtures |
 | `--port <number>` | The port of the studio on this machine; the default is one that is free (with --ui) |
 | `--replace` | Write over the scenario or the flow of this ID if there is one |
 | `--resume` | Reopen the saved scenario \<id>, or the flow named by --flow, on a device: its steps are replayed, and you record on from there; with --ui, the studio opens saved recordings from its page |
+| `--save-fixture <text>` | Also save the recorded API calls as a fixture in .semar/fixtures/\<id>.yaml (with --api) |
 | `--secret-env <text>` | The environment variable that holds the password that you type |
 | `--service <text>` | The service to record against, when the environment has several |
-| `--surface <text>` | What to record: web, or android for an app on a device; --flow, --use, and --ui choose android themselves |
+| `--surface <text>` | What to record: web, android, or api; --flow, --use, and --ui choose android themselves; --api chooses api |
+| `--target <text>` | Upstream base URL for --api proxy recording; defaults to the service baseUrl in .semar/semar.yaml |
 | `--ticket <text>` | The ticket of the scenario; the default is the group of the ID, as SHOP-482 for SHOP-482-07 |
 | `--ui` | Record on a device in a local web studio, in place of the terminal |
 | `--use <text>` | Start the scenario or the flow on a device with this flow: it runs once while you record, and the recording then uses it |
@@ -2903,8 +2912,201 @@ semar mcp [--dir <path>] [--env <name>] [--http <addr>] [--device <serial>] [--o
 | `--read-only` | Refuse every tool that changes something |
 | `--allow-unsafe-urls` | Let `mobile_open_url` open custom schemes. `SEMAR_MCP_ALLOW_UNSAFE_URLS=1` does the same |
 | `--studio[=<addr>]` | Also serve the studio, where a person can watch and take over, at this address on this machine. With no value it is `127.0.0.1` on a free port. Write the address with `=` |
-| `--surfaces <groups>` | The tool groups to serve, from `mobile`, `web`, `api`, and `journey`, separated by commas. The default is every group that a repository can serve, and `mobile` without one |
+| `--surfaces <groups>` | The tool groups to serve, from `mobile`, `web`, `api`, `journey`, and `workflow`, separated by commas. The default is every group that a repository can serve, and `mobile` without one |
 | `--headed` | Show the window of the browser of the web tools. `--studio` implies it |
+
+#### `semar mcp install`
+
+Detect installed IDEs and AI CLIs (`cursor`, `vscode`, `claude`, `codex`, `windsurf`, `gemini`, `zed`, `jetbrains`) and safely merge or remove Semar's MCP server entry without clobbering existing settings or leaking secrets.
+
+```text
+semar mcp install [--client <id|all|auto>] [--scope user|project] [--surfaces <groups>] [--env <name>] [--bin <path>] [--rules] [--dry-run] [--uninstall]
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--bin <path>` | Path to the `semar` binary to record in client configs (default: current executable) |
+| `--client <id>` | Target client: `auto`, `all`, or comma-separated IDs from `cursor`, `vscode`, `claude`, `codex`, `windsurf`, `gemini`, `zed`, `jetbrains` |
+| `--dry-run` | Print planned config paths and merged snippets without writing any files |
+| `--env <name>` | Environment name to pass to `semar mcp --env` |
+| `--rules` | Write standalone Semar agent rule files for the targeted clients without modifying `CLAUDE.md` or `AGENTS.md` |
+| `--scope <scope>` | Config scope: `user` (default) or `project` |
+| `--surfaces <groups>` | Tool groups to expose (`mobile`, `web`, `api`, `journey`, `workflow`); default auto-selects from the repository with Cursor 40-tool budget awareness |
+| `--uninstall` | Remove Semar's MCP server entry from targeted client configs |
+
+#### `semar doctor`
+
+Audit this machine and repository for Semar readiness across backend, web, and Android, and optionally fix missing local prerequisites. Exits 0 when nothing is missing and 2 when missing items remain.
+
+```text
+semar doctor
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--env <text>` | Audit only the named environment |
+| `--fix` | Download missing UiAutomator2 server APKs (SHA-256 verified) and ensure `.semar/.gitignore` |
+| `--json` | Print the audit report as JSON |
+
+#### `semar add service`
+
+Add a backend, web, or Android service to an environment in `.semar/semar.yaml`, preserving existing comments and formatting.
+
+```text
+semar add service <name>
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--android-apk <text>` | Path to the Android APK to install before runs |
+| `--android-package <text>` | Android application ID, such as `com.example.shop` |
+| `--android-reset <text>` | Reset mode before each scenario: `restart`, `clear`, or `none` |
+| `--auth-profile <text>` | Auth profile name for fixture requests to this service |
+| `--base-url <text>` | Base URL of the service, such as `https://api.uat.example.com` |
+| `--build-commit <text>` | JSONPath of the commit in the build probe response (default `$.commit`) |
+| `--build-url <text>` | HTTP build probe URL answering with the running commit |
+| `--env <text>` | Environment to add the service to |
+| `--web-start <text>` | Starting path for a web service, such as `/dashboard` |
+
+#### `semar add env`
+
+Add an environment to `.semar/semar.yaml`, preserving comments. Production environments enforce `GET, HEAD` and `read_only`.
+
+```text
+semar add env <name>
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--effects <text>` | Effects mode: `test_data` or `read_only` (production requires `read_only`) |
+| `--host <text>` | Allowed host for the environment; repeatable |
+| `--kind <text>` | Kind of environment: `test` or `production` (default `"test"`) |
+| `--method <text>` | Allowed HTTP method; repeatable |
+
+#### `semar add account`
+
+Add an auth profile to `authProfiles` in `.semar/semar.yaml`, preserving comments. Raw secrets are never accepted.
+
+```text
+semar add account <name>
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--auth-header <text>` | HTTP header carrying the session token (default `"Authorization"`) |
+| `--auth-value <text>` | Header value template holding `{{secret.TOKEN}}` (default `"Bearer {{secret.TOKEN}}"`) |
+| `--describe <text>` | One-line description of what this account can do |
+| `--no-token` | Create an account with no API token (e.g. browser-only login) |
+| `--token-env <text>` | Environment variable holding the account token |
+| `--web-password-env <text>` | Environment variable holding the web password; requires `--web-user` |
+| `--web-user <text>` | Username for web sign-in; requires `--web-password-env` |
+
+#### `semar add host`
+
+Add one or more allowed hosts to an environment in `.semar/semar.yaml`, preserving comments.
+
+```text
+semar add host <host>...
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--env <text>` | Environment whose hosts list is updated |
+
+#### `semar auth set`
+
+Store a secret value in the operating system keychain under an environment variable name. Prompts without echo on a terminal, or reads from stdin with `--from-stdin`.
+
+```text
+semar auth set <ENV_NAME>
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--from-stdin` | Read the secret value from standard input instead of prompting |
+
+#### `semar auth list`
+
+List stored keychain secrets and repository-referenced secret variables with their resolution source (`env`, `keychain`, or `missing`). Secret values are never printed.
+
+```text
+semar auth list
+```
+
+#### `semar auth rm`
+
+Remove a stored secret from the operating system keychain.
+
+```text
+semar auth rm <ENV_NAME>
+```
+
+#### `semar repro`
+
+Export a self-contained, redacted bug reproduction bundle (zip archive or directory) for a stored run, including the failing or selected scenario, its script, referenced screens and flows, run reports, filtered evidence, `README.md`, and `manifest.json`.
+
+```text
+semar repro [<run id|latest>] [--scenario <id>] [--out <path>] [--format zip|dir] [--force]
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--force` | Overwrite the output path if it already exists |
+| `--format <text>` | Bundle format: zip or dir |
+| `--out <text>` | Output file or directory path; defaults to semar-repro-\<run>.zip |
+| `--scenario <text>` | Export only this scenario ID from the run |
+
+#### `semar smoke`
+
+Run a zero-config OpenAPI contract and latency smoke check against an HTTP API. Read-only by default; pass `--allow-writes` on non-production, non-read-only environments to synthesize minimal write payloads and negative edge checks.
+
+```text
+semar smoke [<base-url>] [--spec <path-or-url>] [--env <name>] [--service <name>] [--allow-writes] [--max-time <duration>] [--header <k:v>] [--token-env <NAME>] [--report-dir <dir>] [--json]
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--allow-writes` | Also synthesize and run POST/PUT/PATCH smoke probes (refused on production and read_only environments) |
+| `--env <text>` | Environment name from .semar/semar.yaml |
+| `--header <text>` | Extra request header as Name: Value (repeatable) |
+| `--json` | Print the smoke report as JSON |
+| `--max-time <duration>` | Maximum allowed response time per request |
+| `--report-dir <text>` | Write smoke.json and smoke.md reports to this directory |
+| `--service <text>` | Service name from .semar/semar.yaml |
+| `--spec <text>` | Path or HTTP(S) URL to an OpenAPI 3 / Swagger 2 specification |
+| `--token-env <text>` | Environment variable (or keychain secret) holding a Bearer token |
+
+#### `semar studio`
+
+Open the local control center for the backend, the web, and mobile. It has four tabs: Setup & Doctor (the audit of the machine, the click that downloads the UiAutomator2 server files, services, environments, accounts, secrets in the keychain, and the MCP config of your IDE), Record (a device, an API proxy, and a Chrome window), Run & Smoke (scenarios, the OpenAPI contract check, and locator repair), and Reports (the runs, each report in a sandboxed frame, and a redacted bug bundle). It serves on the loopback address only, behind the token in the address it prints, until you press Ctrl+C. `semar record --ui` and `semar mcp --studio` are unchanged.
+
+```text
+semar studio [environment] [--port <n>] [--no-open] [--tab setup|record|run|reports]
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--no-open` | Print the address and do not open a browser |
+| `--port <number>` | The port on this machine; the default is one that is free |
+| `--tab <text>` | The tab to open on: setup, record, run, reports |
+
+#### `semar ci init`
+
+Generate a GitHub Actions (`.github/workflows/semar.yml`) or GitLab CI (`.gitlab-ci.yml`) workflow for running Semar in CI with report artifacts and optional idempotent PR/MR summary comments.
+
+```text
+semar ci init [--provider github|gitlab] [--suite <name>] [--env <name>] [--retries <n>] [--branch <name>] [--pr-comment] [--force]
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--branch <text>` | Default branch for push/PR triggers (auto-detected from git or main) |
+| `--env <text>` | Environment name for semar run --env |
+| `--force` | Overwrite an existing workflow file |
+| `--pr-comment` | Include an idempotent PR/MR summary comment step (default true) |
+| `--provider <text>` | CI provider: github or gitlab (auto-detected from git origin when omitted) |
+| `--retries <number>` | Number of retries for flaky scenarios (0 to 5) |
+| `--suite <text>` | Suite name for semar run --suite (defaults to smoke if @suite:smoke exists, otherwise --all) |
 
 #### `semar version`
 

@@ -294,3 +294,28 @@ dialog { overflow-x: hidden; max-height: 92vh; }
 .live-feed .feed-ms { color: var(--text-3); }
 .step.human { border-left: 3px solid var(--ok); }
 .step-who { color: var(--ok); font-size: 12px; }
+
+/* The control center (semar studio): the tab bar and the panels of control.js. */
+.ctl-tabs { display: flex; gap: 0; padding: var(--s-2) var(--s-4) 0; background: var(--surface); border-bottom: 1px solid var(--line); }
+.ctl-tabs .btn { border-radius: var(--r-s) var(--r-s) 0 0; border-bottom: 0; }
+.ctl-host { flex: 0 0 auto; overflow: auto; }
+.ctl-host.grow { flex: 1; min-height: 0; }
+.ctl-panel { padding: var(--s-4); display: flex; flex-direction: column; gap: var(--s-4); max-width: 1100px; }
+.ctl-pane { display: flex; flex-direction: column; gap: var(--s-4); }
+.ctl-sub { margin-bottom: var(--s-2); }
+.ctl-card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-m); padding: var(--s-4); display: flex; flex-direction: column; gap: var(--s-2); }
+.ctl-card h2 { margin: 0 0 var(--s-1); font-size: 15px; }
+.ctl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: var(--s-2) var(--s-3); }
+.ctl-row { display: flex; gap: var(--s-2); flex-wrap: wrap; align-items: center; }
+.ctl-check { display: flex; gap: var(--s-2); align-items: center; font-size: 13px; }
+.ctl-list { display: flex; flex-direction: column; gap: var(--s-1); max-height: 180px; overflow: auto; padding: var(--s-1) 0; }
+.ctl-note { min-height: 1.2em; font-size: 12px; color: var(--text-2); }
+.ctl-note.ok { color: var(--ok); }
+.ctl-note.bad { color: var(--bad); }
+.ctl-out { overflow-x: auto; }
+.ctl-pre { margin: 0; padding: var(--s-3); background: var(--sunken); border-radius: var(--r-s); font: 12px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; }
+.ctl-pre:empty { display: none; }
+.ctl-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.ctl-table th, .ctl-table td { text-align: left; padding: var(--s-1) var(--s-2); border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+.ctl-table th { color: var(--text-3); font-weight: 600; }
+.ctl-report { width: 100%; height: 70vh; border: 1px solid var(--line-strong); border-radius: var(--r-s); background: #fff; }

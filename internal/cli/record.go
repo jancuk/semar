@@ -28,7 +28,6 @@ import (
 	"github.com/jancuk/semar/internal/scenario"
 	"github.com/jancuk/semar/internal/screens"
 	"github.com/jancuk/semar/internal/script"
-	"github.com/jancuk/semar/internal/secret"
 )
 
 type recordTestFlags struct {
@@ -55,6 +54,12 @@ type recordTestFlags struct {
 	// resume reopens the saved scenario or flow, and at is the step to replay to: 0 is all of them.
 	resume bool
 	at     int
+
+	// API proxy recording flags.
+	api         bool
+	target      string
+	listen      string
+	saveFixture string
 }
 
 func newRecordCommand(o options) *cobra.Command {
@@ -68,6 +73,12 @@ func newRecordCommand(o options) *cobra.Command {
 			"With --surface android, with --flow, or with --use, Semar records an app on a device instead: it resets the app, and you act through a numbered list of what the screen shows. --flow <name> records a flow, a reusable set of steps such as a sign-in, in .semar/flows. <scenario id> --use <flow> records a scenario that starts by running a flow. A password is typed with the secret command, kept in memory only, and saved as env:NAME.\n" +
 			"The terminal can edit what it records: delete any step, choose another locator for an element with loc and tap N.K, name screens, and send an element to the common section of the screens file. --resume reopens a saved scenario or flow (with --flow <name>), replays its steps on the device up to --at <step> (all of them by default), and records on from there. Only a scenario or a flow of steps on a device can be reopened, and saving writes the same files again. A password that it types is asked again, because no file holds it. With --ui, the studio has an Open existing menu that does the same.",
 		Args: func(cmd *cobra.Command, args []string) error {
+			if f.api || f.surface == "api" {
+				if err := validateRecordAPIFlags(f); err != nil {
+					return err
+				}
+				return cobra.RangeArgs(1, 2)(cmd, args)
+			}
 			// A flow has no scenario ID, and the studio chooses what it records, so the only argument is the environment.
 			if f.flow != "" || f.ui {
 				return cobra.MaximumNArgs(1)(cmd, args)
@@ -76,9 +87,22 @@ func newRecordCommand(o options) *cobra.Command {
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			switch f.surface {
-			case "", "web", "android":
+			case "", "web", "android", "api":
 			default:
-				return fmt.Errorf("--surface %q must be web or android", f.surface)
+				return fmt.Errorf("--surface %q must be web or android (or api)", f.surface)
+			}
+			if f.api || f.surface == "api" {
+				if err := validateRecordAPIFlags(f); err != nil {
+					return err
+				}
+				if len(args) < 1 {
+					return errors.New("missing required <scenario id> argument")
+				}
+				env := ""
+				if len(args) == 2 {
+					env = args[1]
+				}
+				return recordAPI(cmd.Context(), cmd, o, f, args[0], env)
 			}
 			if mobileRecording(f) || f.surface == "web" && (f.flow != "" || f.use != "" || f.ui) {
 				id, env := "", ""
@@ -112,7 +136,7 @@ func newRecordCommand(o options) *cobra.Command {
 	cmd.Flags().StringVar(&f.secretEnv, "secret-env", "", "the environment variable that holds the password that you type")
 	cmd.Flags().BoolVar(&f.replace, "replace", false, "write over the scenario of this ID if there is one")
 	cmd.Flags().BoolVar(&f.noReplay, "no-replay", false, "do not replay the scenario once after it is written; on a device, do not verify the recording")
-	cmd.Flags().StringVar(&f.surface, "surface", "", "what to record: web, or android for an app on a device; --flow, --use, and --ui choose android themselves")
+	cmd.Flags().StringVar(&f.surface, "surface", "", "what to record: web, android, or api; --flow, --use, and --ui choose android themselves; --api chooses api")
 	cmd.Flags().StringVar(&f.flow, "flow", "", "record a flow of this name on a device, to .semar/flows/<name>.yaml; the only argument is then the environment")
 	cmd.Flags().StringVar(&f.use, "use", "", "start the scenario or the flow on a device with this flow: it runs once while you record, and the recording then uses it")
 	cmd.Flags().BoolVar(&f.ui, "ui", false, "record on a device in a local web studio, in place of the terminal")
@@ -120,6 +144,10 @@ func newRecordCommand(o options) *cobra.Command {
 	cmd.Flags().BoolVar(&f.noOpen, "no-open", false, "print the address of the studio and do not open a browser (with --ui)")
 	cmd.Flags().BoolVar(&f.resume, "resume", false, "reopen the saved scenario <id>, or the flow named by --flow, on a device: its steps are replayed, and you record on from there; with --ui, the studio opens saved recordings from its page")
 	cmd.Flags().IntVar(&f.at, "at", 0, "the step to replay to with --resume, from 1; the default is all the steps, and new steps go after it")
+	cmd.Flags().BoolVar(&f.api, "api", false, "record an API scenario through a loopback HTTP reverse proxy (same as --surface api)")
+	cmd.Flags().StringVar(&f.target, "target", "", "upstream base URL for --api proxy recording; defaults to the service baseUrl in .semar/semar.yaml")
+	cmd.Flags().StringVar(&f.listen, "listen", "127.0.0.1:0", "loopback listen address for --api proxy recording")
+	cmd.Flags().StringVar(&f.saveFixture, "save-fixture", "", "also save the recorded API calls as a fixture in .semar/fixtures/<id>.yaml (with --api)")
 	addDirFlag(cmd, &f.dir)
 	return cmd
 }
@@ -560,7 +588,7 @@ type recordingWindow struct {
 func startRecording(ctx context.Context, o options, cfg config.Config, w recordingWindow, first string) (*web.Recorder, error) {
 	ro := web.RecorderOptions{Chrome: w.Chrome, Home: w.Home, Environment: w.Environment, Account: w.Account, Hidden: w.Hidden, Policy: w.Policy}
 	if who := cfg.AuthProfiles[w.Account].Web; who != nil {
-		ro.SignIn = &web.RecorderSignIn{Account: w.Account, Who: *who, Secrets: secret.NewEnv(o.LookupEnv)}
+		ro.SignIn = &web.RecorderSignIn{Account: w.Account, Who: *who, Secrets: o.secrets()}
 	}
 	rec, err := web.StartRecorder(ctx, ro)
 	if err != nil {

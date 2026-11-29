@@ -22,7 +22,6 @@ import (
 	"github.com/jancuk/semar/internal/openapi"
 	"github.com/jancuk/semar/internal/recorder"
 	"github.com/jancuk/semar/internal/redact"
-	"github.com/jancuk/semar/internal/secret"
 	"github.com/jancuk/semar/internal/stage/plan"
 	"github.com/jancuk/semar/internal/trial"
 )
@@ -93,7 +92,7 @@ func planTrial(ctx context.Context, stderr io.Writer, o options, f planFlags, cf
 	if !cfg.AuthProfiles[in.AuthProfile].HasToken() {
 		return skip(fmt.Sprintf("the account %s has no token", in.AuthProfile))
 	}
-	secrets := secret.NewEnv(o.LookupEnv)
+	secrets := o.secrets()
 	needs := map[string]string{in.AuthProfile: "the trial run"}
 	if cat != nil {
 		for _, fx := range cat.Fixtures {

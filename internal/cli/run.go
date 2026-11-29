@@ -311,7 +311,7 @@ func newReplay(ctx context.Context, o options, repo string, cfg config.Config, e
 // newEnvRig loads the sessions of the profiles named in needs, which maps a profile to whoever
 // needs it, and builds the engine of one run.
 func newEnvRig(ctx context.Context, o options, repo string, cfg config.Config, env config.Environment, declared declaredBuilds, needs map[string]string) (*envRig, error) {
-	secrets := secret.NewEnv(o.LookupEnv)
+	secrets := o.secrets()
 	sessions, err := loadSessions(ctx, cfg, secrets, needs)
 	if err != nil {
 		return nil, err

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/jancuk/semar/internal/atomicfile"
 	"github.com/jancuk/semar/internal/config"
+	"github.com/jancuk/semar/internal/detect"
 	"github.com/jancuk/semar/internal/hostrule"
 	"github.com/jancuk/semar/internal/idcheck"
 	"github.com/jancuk/semar/internal/knowledge"
@@ -34,7 +36,7 @@ const (
 	defaultBuildPath  = "$.commit"
 )
 
-// initFlags are the flags of semar init. plan takes the same flags.
+// initFlags are the flags of semar init. plan takes the shared subset via addInitFlags.
 type initFlags struct {
 	baseURL, env, service, authHeader, authValue, tokenEnv string
 	buildURL, buildCommit, kind                            string
@@ -43,9 +45,14 @@ type initFlags struct {
 	webUsers                                               []string // name=user, one for each account that signs in on the web
 	webPasswordEnvs                                        []string // name=ENV, the variable of that password
 	noToken                                                bool     // the default account has no session and no secrets
+
+	// Init-only flags (not registered on semar plan).
+	androidPackage, androidAPK, androidReset, webStart string
+	auto                                               bool
 }
 
 var initFlagNames = []string{"base-url", "service", "auth-header", "auth-value", "token-env", "build-url", "build-commit", "kind", "account", "describe", "web-user", "web-password-env"}
+var initOnlyFlagNames = []string{"android-package", "android-apk", "android-reset", "web-start", "auto"}
 
 func addInitFlags(cmd *cobra.Command, f *initFlags) {
 	cmd.Flags().StringVar(&f.baseURL, "base-url", "", "the address of the service in the environment, such as https://orders.uat.example.com")
@@ -69,6 +76,11 @@ func initFlagGiven(cmd *cobra.Command) bool {
 			return true
 		}
 	}
+	for _, name := range initOnlyFlagNames {
+		if cmd.Flags().Changed(name) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -85,23 +97,29 @@ func newInitCommand(o options) *cobra.Command {
 			given := givenInitFlags(cmd)
 			asked := false
 			canSkipToken := tokenMayBeSkipped(given, o.LookupEnv)
-			if _, err := os.Lstat(configPath(dir)); err == nil && f.baseURL == "" && !initFlagGiven(cmd) {
+			if _, err := os.Lstat(configPath(dir)); err == nil && f.baseURL == "" && f.androidPackage == "" && !f.auto && !initFlagGiven(cmd) {
 				return checkMachine(cmd.Context(), o, cmd.OutOrStdout(), dir)
 			}
-			if f.baseURL == "" {
+			if f.auto {
+				return runAutoInit(cmd.Context(), o, cmd.OutOrStdout(), dir, f, given)
+			}
+			var a *asker
+			if f.baseURL == "" && f.androidPackage == "" {
 				if !o.Terminal() {
 					return errors.New("--base-url is required: the address of the service in the environment. " +
 						"On a terminal, semar init asks for it; here standard input is not a terminal, so it asks nothing")
 				}
-				a := newAsker(cmd.Context(), o.Stdin, cmd.OutOrStdout())
+				a = newAsker(cmd.Context(), o.Stdin, cmd.OutOrStdout())
 				answersWebPage := func(addr string) bool { return canSkipToken && isWebPage(cmd.Context(), o.HTTP, addr) }
 				if err := askInit(a, dir, &f, given, answersWebPage); err != nil {
 					return err
 				}
 				asked = true
 			}
-			data, err := buildInitConfig(dir, f)
-			if err != nil {
+			if f.baseURL == "" && f.androidPackage != "" && canSkipToken {
+				f.noToken = true
+			}
+			if _, err := buildInitConfig(dir, f); err != nil {
 				return err
 			}
 			if cfg, err := config.Load(dir); err == nil {
@@ -118,10 +136,10 @@ func newInitCommand(o options) *cobra.Command {
 				fmt.Fprintf(cmd.OutOrStdout(), "%s already has these settings; nothing was written\n", configFileName)
 				return nil
 			}
-			if !asked && canSkipToken && isWebPage(cmd.Context(), o.HTTP, f.baseURL) {
+			if !asked && f.baseURL != "" && canSkipToken && isWebPage(cmd.Context(), o.HTTP, f.baseURL) {
 				f.noToken = true
 			}
-			if f.buildURL == "" && f.buildCommit == "" {
+			if f.baseURL != "" && f.buildURL == "" && f.buildCommit == "" {
 				if probe, ok := findBuildProbe(cmd.Context(), o.HTTP, f.baseURL); ok {
 					f.buildURL = probe
 					fmt.Fprintf(cmd.OutOrStdout(), "Found   the build probe at %s\n", probe)
@@ -130,7 +148,8 @@ func newInitCommand(o options) *cobra.Command {
 						strings.TrimRight(f.baseURL, "/")+versionPath, noProbeConsequence(f.baseURL))
 				}
 			}
-			if data, err = buildInitConfig(dir, f); err != nil {
+			data, err := buildInitConfig(dir, f)
+			if err != nil {
 				return err
 			}
 			path, err := writeInitConfig(dir, data)
@@ -138,6 +157,16 @@ func newInitCommand(o options) *cobra.Command {
 				return err
 			}
 			if asked {
+				if f.noToken && f.baseURL != "" && a != nil {
+					if ans, ok := a.ask("Sign in now with semar login? [y/N]"); ok && (strings.EqualFold(ans, "y") || strings.EqualFold(ans, "yes")) {
+						fmt.Fprintf(cmd.OutOrStdout(), "Wrote %s.\n", configFileName)
+						loginCmd := newLoginCommand(o)
+						loginCmd.SetOut(cmd.OutOrStdout())
+						loginCmd.SetErr(cmd.ErrOrStderr())
+						loginCmd.SetArgs([]string{"--dir", dir})
+						return loginCmd.ExecuteContext(cmd.Context())
+					}
+				}
 				printAskedDone(cmd.OutOrStdout(), f, o.LookupEnv)
 				return nil
 			}
@@ -147,6 +176,11 @@ func newInitCommand(o options) *cobra.Command {
 	}
 	addInitFlags(cmd, &f)
 	cmd.Flags().StringVar(&f.env, "env", "", "the name of the environment (default uat, or production with --kind production)")
+	cmd.Flags().StringVar(&f.androidPackage, "android-package", "", "Android application ID (e.g. com.example.shop); allows init without --base-url")
+	cmd.Flags().StringVar(&f.androidAPK, "android-apk", "", "path to the Android APK in the repository to install before runs")
+	cmd.Flags().StringVar(&f.androidReset, "android-reset", "", "reset mode before each Android scenario: restart, clear, or none")
+	cmd.Flags().StringVar(&f.webStart, "web-start", "", "starting path for a web service below --base-url, such as /app")
+	cmd.Flags().BoolVar(&f.auto, "auto", false, "auto-detect backend, web, and Android surfaces in the repository and write .semar/semar.yaml without prompts")
 	addDirFlag(cmd, &dir)
 	return cmd
 }
@@ -175,6 +209,11 @@ func printInitDone(w io.Writer, path string, f initFlags) {
 		printAccounts(w, f)
 		return
 	}
+	if f.baseURL == "" && f.androidPackage != "" {
+		printAccounts(w, f)
+		fmt.Fprintln(w, "Next: semar doctor --fix, then semar record")
+		return
+	}
 	fmt.Fprintln(w, noTokenLine)
 	printAccounts(w, f)
 	fmt.Fprintln(w, initNext(f))
@@ -201,18 +240,47 @@ var (
 
 // buildInitConfig checks the flags and returns the configuration that init writes.
 func buildInitConfig(dir string, f initFlags) ([]byte, error) {
-	u, err := url.Parse(f.baseURL)
-	switch {
-	case err != nil:
-		return nil, fmt.Errorf("--base-url %q is not a URL: %w", f.baseURL, err)
-	case u.Scheme != "http" && u.Scheme != "https":
-		return nil, fmt.Errorf("--base-url %q must start with http:// or https://", f.baseURL)
-	case u.Hostname() == "":
-		return nil, fmt.Errorf("--base-url %q names no host", f.baseURL)
-	case u.User != nil:
-		return nil, errors.New("--base-url must not hold a user name or a password; the token goes in the environment variable of --token-env")
-	case u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(f.baseURL, "#"):
-		return nil, fmt.Errorf("--base-url %q must not hold a query or a fragment", f.baseURL)
+	var u *url.URL
+	if f.baseURL != "" {
+		var err error
+		u, err = url.Parse(f.baseURL)
+		switch {
+		case err != nil:
+			return nil, fmt.Errorf("--base-url %q is not a URL: %w", f.baseURL, err)
+		case u.Scheme != "http" && u.Scheme != "https":
+			return nil, fmt.Errorf("--base-url %q must start with http:// or https://", f.baseURL)
+		case u.Hostname() == "":
+			return nil, fmt.Errorf("--base-url %q names no host", f.baseURL)
+		case u.User != nil:
+			return nil, errors.New("--base-url must not hold a user name or a password; the token goes in the environment variable of --token-env")
+		case u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(f.baseURL, "#"):
+			return nil, fmt.Errorf("--base-url %q must not hold a query or a fragment", f.baseURL)
+		}
+	} else if f.androidPackage == "" {
+		return nil, errors.New("--base-url is required unless --android-package is set")
+	}
+	if f.webStart != "" {
+		if f.baseURL == "" {
+			return nil, errors.New("--web-start requires --base-url")
+		}
+		if !strings.HasPrefix(f.webStart, "/") || strings.HasPrefix(f.webStart, "//") || strings.ContainsAny(f.webStart, " \t\r\n\\") {
+			return nil, fmt.Errorf("--web-start must be a path starting with one /, got %q", f.webStart)
+		}
+	}
+	if f.androidPackage != "" {
+		if !config.ValidAndroidPackage(f.androidPackage) {
+			return nil, fmt.Errorf("--android-package %q is not a package name such as com.example.shop", f.androidPackage)
+		}
+		switch f.androidReset {
+		case "", config.ResetRestart, config.ResetClear, config.ResetNone:
+		default:
+			return nil, fmt.Errorf("--android-reset must be %s, %s, or %s, got %q", config.ResetRestart, config.ResetClear, config.ResetNone, f.androidReset)
+		}
+		if strings.ContainsFunc(f.androidAPK, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+			return nil, errors.New("--android-apk must not hold a control character")
+		}
+	} else if f.androidAPK != "" || f.androidReset != "" {
+		return nil, errors.New("--android-apk and --android-reset require --android-package")
 	}
 	kind := f.kind
 	if kind == "" {
@@ -220,6 +288,9 @@ func buildInitConfig(dir string, f initFlags) ([]byte, error) {
 	}
 	if kind != config.KindTest && kind != config.KindProduction {
 		return nil, fmt.Errorf("--kind %q must be %s or %s", f.kind, config.KindTest, config.KindProduction)
+	}
+	if kind == config.KindProduction && f.androidPackage != "" {
+		return nil, errors.New("--android-package cannot be used with --kind production")
 	}
 	env := f.env
 	if env == "" {
@@ -233,6 +304,8 @@ func buildInitConfig(dir string, f initFlags) ([]byte, error) {
 	if kind == config.KindProduction {
 		methods = []*yaml.Node{text("GET"), text("HEAD")}
 		mode = "read_only"
+	} else if f.baseURL == "" && f.androidPackage != "" {
+		methods = []*yaml.Node{text("GET")}
 	}
 	if err := idcheck.Check("environment name", env); err != nil {
 		return nil, fmt.Errorf("--env: %w", err)
@@ -255,9 +328,15 @@ func buildInitConfig(dir string, f initFlags) ([]byte, error) {
 	if !envVarPattern.MatchString(f.tokenEnv) {
 		return nil, fmt.Errorf("--token-env %q is not the name of an environment variable", f.tokenEnv)
 	}
-	probe, err := buildProbe(u, f)
-	if err != nil {
-		return nil, err
+	var probe *config.BuildProbe
+	if u != nil {
+		var err error
+		probe, err = buildProbe(u, f)
+		if err != nil {
+			return nil, err
+		}
+	} else if f.buildURL != "" || f.buildCommit != "" {
+		return nil, errors.New("--build-url requires --base-url")
 	}
 	accounts, err := parseAccounts(f.accounts)
 	if err != nil {
@@ -296,17 +375,18 @@ func buildInitConfig(dir string, f initFlags) ([]byte, error) {
 	for _, a := range accounts {
 		profiles.Content = append(profiles.Content, text(a.name), profile(a.name, a.env))
 	}
+	envMap := mapping("kind", text(kind))
+	if u != nil {
+		envMap.Content = append(envMap.Content, text("hosts"), flow(sequence(quoted(strings.ToLower(u.Host)))))
+	}
+	envMap.Content = append(envMap.Content,
+		text("methods"), flow(sequence(methods...)),
+		text("effects"), mapping("mode", text(mode)),
+		text("services"), sequence(serviceNodeFull(service, f, probe)),
+	)
 	doc := mapping(
 		"version", &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: "1"},
-		"environments", mapping(
-			env, mapping(
-				"kind", text(kind),
-				"hosts", flow(sequence(quoted(strings.ToLower(u.Host)))),
-				"methods", flow(sequence(methods...)),
-				"effects", mapping("mode", text(mode)),
-				"services", sequence(serviceNode(service, f.baseURL, probe)),
-			),
-		),
+		"environments", mapping(env, envMap),
 		"authProfiles", profiles,
 	)
 	if found := knowledge.WithFolder(knowledge.Conventional(dir), folderInWorkTree(dir)); len(found) > 0 {
@@ -469,13 +549,223 @@ func buildProbe(base *url.URL, f initFlags) (*config.BuildProbe, error) {
 	return &config.BuildProbe{Probe: "http", URL: f.buildURL, Commit: commit}, nil
 }
 
-func serviceNode(name, baseURL string, probe *config.BuildProbe) *yaml.Node {
-	if probe == nil {
-		return mapping("name", text(name), "baseUrl", text(baseURL))
+func serviceNodeFull(name string, f initFlags, probe *config.BuildProbe) *yaml.Node {
+	n := mapping("name", text(name))
+	if f.baseURL != "" {
+		n.Content = append(n.Content, text("baseUrl"), text(f.baseURL))
 	}
-	build := mapping("probe", text(probe.Probe), "url", quoted(probe.URL), "commit", quoted(probe.Commit))
-	build.Style = yaml.FlowStyle
-	return mapping("name", text(name), "baseUrl", text(baseURL), "build", build)
+	if probe != nil {
+		build := mapping("probe", text(probe.Probe), "url", quoted(probe.URL), "commit", quoted(probe.Commit))
+		build.Style = yaml.FlowStyle
+		n.Content = append(n.Content, text("build"), build)
+	}
+	if f.webStart != "" {
+		n.Content = append(n.Content, text("web"), mapping("start", text(f.webStart)))
+	}
+	if f.androidPackage != "" {
+		an := mapping("appPackage", text(f.androidPackage))
+		if f.androidAPK != "" {
+			an.Content = append(an.Content, text("apk"), text(f.androidAPK))
+		}
+		if f.androidReset != "" {
+			an.Content = append(an.Content, text("reset"), text(f.androidReset))
+		}
+		n.Content = append(n.Content, text("android"), an)
+	}
+	return n
+}
+
+func runAutoInit(ctx context.Context, o options, w io.Writer, dir string, f initFlags, given map[string]bool) error {
+	for _, name := range []string{"base-url", "android-package", "android-apk", "build-url", "build-commit", "kind", "account", "describe", "web-user", "web-password-env"} {
+		if given[name] {
+			return fmt.Errorf("--%s cannot be used with --auto", name)
+		}
+	}
+	if f.kind != "" && f.kind != config.KindTest {
+		return fmt.Errorf("--kind %q cannot be used with --auto", f.kind)
+	}
+	if f.webStart != "" {
+		if !strings.HasPrefix(f.webStart, "/") || strings.HasPrefix(f.webStart, "//") || strings.ContainsAny(f.webStart, " \t\r\n\\") {
+			return fmt.Errorf("--web-start must be a path starting with one /, got %q", f.webStart)
+		}
+	}
+	switch f.androidReset {
+	case "", config.ResetRestart, config.ResetClear, config.ResetNone:
+	default:
+		return fmt.Errorf("--android-reset must be %s, %s, or %s, got %q", config.ResetRestart, config.ResetClear, config.ResetNone, f.androidReset)
+	}
+	if f.service != "" {
+		if err := idcheck.Check("service name", f.service); err != nil {
+			return fmt.Errorf("--service: %w", err)
+		}
+	}
+	if !headerNamePattern.MatchString(f.authHeader) {
+		return fmt.Errorf("--auth-header %q is not a header name", f.authHeader)
+	}
+	if !strings.Contains(f.authValue, tokenPlaceholder) || strings.Count(f.authValue, "{{") != 1 {
+		return fmt.Errorf("--auth-value must hold %s once and no other {{", tokenPlaceholder)
+	}
+	if strings.ContainsFunc(f.authValue, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		return errors.New("--auth-value must not hold a control character")
+	}
+	if !envVarPattern.MatchString(f.tokenEnv) {
+		return errors.New("--token-env is not the name of an environment variable (pass the variable name, not the secret value)")
+	}
+	if _, err := os.Lstat(configPath(dir)); err == nil {
+		return fmt.Errorf("%s already exists; use semar add or edit it directly", configFileName)
+	}
+	res, err := detect.Detect(ctx, dir, detect.Options{
+		LookupEnv:  o.LookupEnv,
+		FindChrome: func(string) (string, error) { return "", nil },
+		FindADB:    func(func(string) (string, bool), string) (string, error) { return "", nil },
+	})
+	if err != nil {
+		return err
+	}
+	if res.Empty() {
+		return errors.New("semar init --auto found no backend, web, or Android surface in this repository; pass --base-url or --android-package instead")
+	}
+	for _, line := range res.SummaryLines() {
+		fmt.Fprintf(w, "Detected %s\n", line)
+	}
+
+	envName := f.env
+	if envName == "" {
+		envName = defaultEnvName
+	}
+	if err := idcheck.Check("environment name", envName); err != nil {
+		return fmt.Errorf("--env: %w", err)
+	}
+
+	var (
+		services []*yaml.Node
+		hosts    []string
+		addHost  = func(rawURL string) {
+			if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
+				h := strings.ToLower(u.Host)
+				if !slices.Contains(hosts, h) {
+					hosts = append(hosts, h)
+				}
+			}
+		}
+	)
+	baseName := f.service
+	if baseName == "" {
+		baseName = defaultServiceName(dir)
+	}
+	multi := 0
+	if res.Backend != nil && res.Backend.SuggestedURL != "" {
+		multi++
+	}
+	if res.Web != nil && res.Web.SuggestedURL != "" {
+		multi++
+	}
+	if res.Mobile != nil && res.Mobile.AppPackage != "" {
+		multi++
+	}
+	if multi == 0 {
+		return errors.New("semar init --auto detected a project, but could not determine a base URL or Android package; pass --base-url or --android-package")
+	}
+
+	hasBackend := false
+	if res.Backend != nil && res.Backend.SuggestedURL != "" {
+		hasBackend = true
+		name := baseName
+		if multi > 1 {
+			name = "api"
+		}
+		addHost(res.Backend.SuggestedURL)
+		services = append(services, mapping("name", text(name), "baseUrl", text(res.Backend.SuggestedURL)))
+	}
+	if res.Web != nil && res.Web.SuggestedURL != "" {
+		name := baseName
+		if multi > 1 {
+			name = "web"
+		}
+		addHost(res.Web.SuggestedURL)
+		sn := mapping("name", text(name), "baseUrl", text(res.Web.SuggestedURL))
+		if f.webStart != "" {
+			sn.Content = append(sn.Content, text("web"), mapping("start", text(f.webStart)))
+		}
+		services = append(services, sn)
+	}
+	if res.Mobile != nil && res.Mobile.AppPackage != "" {
+		name := baseName
+		if multi > 1 {
+			name = "mobile"
+		}
+		an := mapping("appPackage", text(res.Mobile.AppPackage))
+		if len(res.Mobile.DebugAPKs) > 0 {
+			an.Content = append(an.Content, text("apk"), text(res.Mobile.DebugAPKs[0]))
+		}
+		if f.androidReset != "" {
+			an.Content = append(an.Content, text("reset"), text(f.androidReset))
+		}
+		services = append(services, mapping("name", text(name), "android", an))
+	}
+
+	flow := func(n *yaml.Node) *yaml.Node { n.Style = yaml.FlowStyle; return n }
+	envMap := mapping("kind", text(config.KindTest))
+	if len(hosts) > 0 {
+		hostNodes := make([]*yaml.Node, len(hosts))
+		for i, h := range hosts {
+			hostNodes[i] = quoted(h)
+		}
+		envMap.Content = append(envMap.Content, text("hosts"), flow(sequence(hostNodes...)))
+	}
+	methods := []*yaml.Node{text("GET"), text("POST"), text("PUT"), text("PATCH"), text("DELETE")}
+	if len(hosts) == 0 {
+		methods = []*yaml.Node{text("GET")}
+	}
+	envMap.Content = append(envMap.Content,
+		text("methods"), flow(sequence(methods...)),
+		text("effects"), mapping("mode", text("test_data")),
+		text("services"), sequence(services...),
+	)
+
+	var defaultProf *yaml.Node
+	if hasBackend {
+		defaultProf = mapping(
+			"session", flow(mapping("header", text(f.authHeader), "value", quoted(f.authValue))),
+			"secrets", flow(mapping("TOKEN", quoted("env:"+f.tokenEnv))),
+		)
+	} else {
+		defaultProf = &yaml.Node{Kind: yaml.MappingNode, Style: yaml.FlowStyle}
+	}
+	doc := mapping(
+		"version", &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: "1"},
+		"environments", mapping(envName, envMap),
+		"authProfiles", mapping("default", defaultProf),
+	)
+	if found := knowledge.WithFolder(knowledge.Conventional(dir), folderInWorkTree(dir)); len(found) > 0 {
+		list := make([]*yaml.Node, len(found))
+		for i, k := range found {
+			list[i] = mapping("id", text(k.ID), "kind", text(k.Kind), "path", quoted(k.Path))
+		}
+		doc.Content = append(doc.Content, text("knowledge"), sequence(list...))
+	}
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{doc}}); err != nil {
+		return fmt.Errorf("write the configuration: %w", err)
+	}
+	if err := enc.Close(); err != nil {
+		return fmt.Errorf("write the configuration: %w", err)
+	}
+	path, err := writeInitConfig(dir, buf.Bytes())
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "wrote %s\n", path)
+	if hasBackend {
+		fmt.Fprintf(w, "Next: semar auth set %s (or export %s=...), then semar doctor\n", f.tokenEnv, f.tokenEnv)
+	} else if res.Mobile != nil && res.Mobile.AppPackage != "" {
+		fmt.Fprintln(w, "Next: semar doctor --fix, then semar record")
+	} else {
+		fmt.Fprintln(w, "Next: semar login")
+	}
+	return nil
 }
 
 // writeInitConfig writes the configuration only when none exists, and keeps it only when it loads.

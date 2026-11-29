@@ -63,26 +63,31 @@ func newStatusCommand(o options) *cobra.Command {
 }
 
 func showStatus(ctx context.Context, stdout, stderr io.Writer, o options, f statusFlags) error {
+	_, err := computeAndPrintStatus(ctx, stdout, stderr, o, f)
+	return err
+}
+
+func computeAndPrintStatus(ctx context.Context, stdout, stderr io.Writer, o options, f statusFlags) (status.Report, error) {
 	for _, k := range f.tickets {
 		if err := idcheck.Check("ticket", k); err != nil {
-			return err
+			return status.Report{}, err
 		}
 	}
 	if len(f.builds) > 0 && f.env == "" {
-		return errors.New("--build needs an environment: it names the build that a service without a probe runs now")
+		return status.Report{}, errors.New("--build needs an environment: it names the build that a service without a probe runs now")
 	}
 	if f.run != "" {
 		if err := idcheck.Check("run ID", f.run); err != nil {
-			return err
+			return status.Report{}, err
 		}
 	}
 	cfg, err := loadConfigOrNone(f.dir)
 	if err != nil {
-		return err
+		return status.Report{}, err
 	}
 	all, err := loadObligations(f.dir)
 	if err != nil {
-		return err
+		return status.Report{}, err
 	}
 
 	in := status.Input{}
@@ -94,12 +99,12 @@ func showStatus(ctx context.Context, stdout, stderr io.Writer, o options, f stat
 		obs = slices.DeleteFunc(slices.Clone(all), func(l obligation.Located) bool { return !slices.Contains(f.tickets, ticketKey(l)) })
 		if len(obs) == 0 {
 			fmt.Fprintf(stdout, "no use case: no obligation belongs to %s\n", terminalSafe(strings.Join(f.tickets, ", ")))
-			return exitError{ExitUndecided}
+			return status.Report{Code: ExitUndecided}, exitError{ExitUndecided}
 		}
 	default:
 		lc, err := readLocalChange(ctx, f.dir, cfg, f.base)
 		if err != nil {
-			return err
+			return status.Report{}, err
 		}
 		if lc.Repo {
 			in.Branch, in.Base = lc.Change.Head, lc.Change.Base
@@ -112,7 +117,7 @@ func showStatus(ctx context.Context, stdout, stderr io.Writer, o options, f stat
 		if len(in.Tickets) == 0 {
 			fmt.Fprintf(stdout, "On %s against %s\nno ticket: no commit of the change names one, so there is no use case to show. Name them with --ticket, or show every use case with --all\n",
 				terminalSafe(lc.Change.Head), terminalSafe(lc.Change.Base))
-			return exitError{ExitUndecided}
+			return status.Report{Code: ExitUndecided}, exitError{ExitUndecided}
 		}
 		have := map[string]bool{}
 		for _, l := range all {
@@ -132,48 +137,48 @@ func showStatus(ctx context.Context, stdout, stderr io.Writer, o options, f stat
 	}
 	if len(obs) == 0 && len(in.NotPlanned) == 0 {
 		fmt.Fprintln(stdout, "no use case: there is no obligation in .semar/obligations")
-		return exitError{ExitUndecided}
+		return status.Report{Code: ExitUndecided}, exitError{ExitUndecided}
 	}
 
 	var current []domain.BuildRef
 	in.Environment, current, in.BuildsRead, err = readBuilds(ctx, stderr, f.dir, cfg, f.env, f.builds)
 	if err != nil {
-		return err
+		return status.Report{}, err
 	}
 	rep, err := statusReport(stderr, o, f.dir, in, obs, domain.RunID(f.run), current)
 	if err != nil {
-		return err
+		return status.Report{}, err
 	}
 	in = rep.Input
 	if f.html != "" {
 		var page bytes.Buffer
 		if err := status.HTML(&page, rep); err != nil {
-			return err
+			return status.Report{}, err
 		}
 		if err := atomicfile.Write(f.html, page.Bytes()); err != nil {
-			return fmt.Errorf("write %s: %w", f.html, err)
+			return status.Report{}, fmt.Errorf("write %s: %w", f.html, err)
 		}
 		fmt.Fprintf(stderr, "semar: wrote %s\n", f.html)
 	}
 	if f.checklist {
 		if err := printChecklist(stdout, in.Entries); err != nil {
-			return err
+			return status.Report{}, err
 		}
 	} else {
 		if err := status.Text(stdout, rep); err != nil {
-			return err
+			return status.Report{}, err
 		}
 		if f.run != "" && needsAPerson(in.Entries) {
 			fmt.Fprintln(stdout)
 			if err := obligation.Checklist(stdout, in.Entries, ""); err != nil {
-				return err
+				return status.Report{}, err
 			}
 		}
 	}
 	if rep.Code != ExitOK {
-		return exitError{rep.Code}
+		return rep, exitError{rep.Code}
 	}
-	return nil
+	return rep, nil
 }
 
 // noTicketCommit is a commit of the change that names no ticket, as its short ID and its subject.

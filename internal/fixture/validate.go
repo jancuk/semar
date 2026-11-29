@@ -64,6 +64,17 @@ var (
 	credentialHeaders = []string{"Authorization", "Cookie", "Proxy-Authorization", "Host"}
 )
 
+// CheckID validates a fixture ID against the fixture naming rules (F2).
+func CheckID(id string) error {
+	if !idPattern.MatchString(id) {
+		return fmt.Errorf("fixture ID %q must match %s", id, idRule)
+	}
+	if len(id) > maxIDBytes {
+		return fmt.Errorf("fixture ID %q is longer than %d bytes", id, maxIDBytes)
+	}
+	return nil
+}
+
 // Validate checks rules F2 to F14 on a parsed fixture. With services set, it also checks F16: every
 // step names one of them. With services nil, F16 is skipped; an empty list refuses every service.
 // F1 and F15 are checked by Parse.

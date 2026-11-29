@@ -16,7 +16,7 @@ import (
 
 func TestGuardObserveRefusesWritesOnEverySurface(t *testing.T) {
 	g := mcpkit.Guard{Observe: true, Reason: "the environment is production"}
-	for _, s := range []mcpkit.Surface{"mobile", "web", "api", "journey", "control"} {
+	for _, s := range []mcpkit.Surface{"mobile", "web", "api", "journey", "control", "workflow"} {
 		if err := g.Allow(s, false); err != nil {
 			t.Errorf("%s read: %v", s, err)
 		}

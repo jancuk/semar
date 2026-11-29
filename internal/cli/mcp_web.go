@@ -62,10 +62,17 @@ func buildMCPWeb(w *mcpWiring) (mcpSurfaceResult, error) {
 	if len(services) == 0 {
 		return mcpSurfaceResult{}, mcpUnavailable("no web service configured: no service of the environment has a baseUrl")
 	}
+	secretLookup := w.LookupEnv
+	if w.Secrets != nil {
+		secretLookup = func(name string) (string, bool) {
+			v, err := w.Secrets.Resolve(context.Background(), "env:"+name)
+			return v, err == nil
+		}
+	}
 	be := &mcpWebBackend{w: w, env: env}
 	m := webmcp.New(webmcp.Options{
 		Backend: be, Services: services, Hosts: env.Hosts, Policy: w.Policy, Guard: w.Guard, Scrub: w.Scrubber,
-		Outputs: w.Outputs, LookupEnv: w.LookupEnv, OnSecret: func(v string) { w.AddSecrets(v) }, Baton: w.Baton,
+		Outputs: w.Outputs, LookupEnv: secretLookup, OnSecret: func(v string) { w.AddSecrets(v) }, Baton: w.Baton,
 	})
 	mcpWebMu.Lock()
 	mcpWebManagers[w] = m

@@ -17,7 +17,17 @@ const configFileName = ".semar/semar.yaml"
 func givenInitFlags(cmd *cobra.Command) map[string]bool {
 	given := map[string]bool{}
 	for _, name := range initFlagNames {
-		given[name] = cmd.Flags().Changed(name)
+		if cmd.Flags().Lookup(name) != nil {
+			given[name] = cmd.Flags().Changed(name)
+		}
+	}
+	for _, name := range initOnlyFlagNames {
+		if name == "auto" {
+			continue
+		}
+		if cmd.Flags().Lookup(name) != nil {
+			given[name] = cmd.Flags().Changed(name)
+		}
 	}
 	return given
 }
@@ -113,6 +123,91 @@ func diffInitFlags(cfg config.Config, envFlag, profileFlag string, f initFlags, 
 	}
 	if given["build-commit"] {
 		probe("build-commit", f.buildCommit, func(b *config.BuildProbe) string { return b.Commit })
+	}
+	if given["web-start"] {
+		var have []string
+		matched := false
+		for _, s := range cands {
+			if s.Web == nil {
+				continue
+			}
+			if s.Web.Start == f.webStart {
+				matched = true
+				break
+			}
+			have = append(have, s.Web.Start)
+		}
+		if !matched {
+			if len(have) == 0 {
+				diffs = append(diffs, fmt.Sprintf("  --web-start is %s, and the file has no web start %s", terminalSafe(f.webStart), where))
+			} else {
+				differ("web-start", f.webStart, list(have)+" "+where)
+			}
+		}
+	}
+	if given["android-package"] {
+		var match []config.Service
+		var have []string
+		for _, s := range cands {
+			if s.Android == nil {
+				continue
+			}
+			have = append(have, s.Android.AppPackage)
+			if s.Android.AppPackage == f.androidPackage {
+				match = append(match, s)
+			}
+		}
+		if len(match) == 0 {
+			if len(have) == 0 {
+				diffs = append(diffs, fmt.Sprintf("  --android-package is %s, and the file has no Android service %s", terminalSafe(f.androidPackage), where))
+			} else {
+				differ("android-package", f.androidPackage, list(have)+" "+where)
+			}
+		} else {
+			cands = match
+		}
+	}
+	if given["android-apk"] {
+		var have []string
+		matched := false
+		for _, s := range cands {
+			if s.Android == nil || s.Android.APK == "" {
+				continue
+			}
+			if s.Android.APK == f.androidAPK {
+				matched = true
+				break
+			}
+			have = append(have, s.Android.APK)
+		}
+		if !matched {
+			if len(have) == 0 {
+				diffs = append(diffs, fmt.Sprintf("  --android-apk is %s, and the file has no Android APK %s", terminalSafe(f.androidAPK), where))
+			} else {
+				differ("android-apk", f.androidAPK, list(have)+" "+where)
+			}
+		}
+	}
+	if given["android-reset"] {
+		var have []string
+		matched := false
+		for _, s := range cands {
+			if s.Android == nil || s.Android.Reset == "" {
+				continue
+			}
+			if s.Android.Reset == f.androidReset {
+				matched = true
+				break
+			}
+			have = append(have, s.Android.Reset)
+		}
+		if !matched {
+			if len(have) == 0 {
+				diffs = append(diffs, fmt.Sprintf("  --android-reset is %s, and the file has no Android reset %s", terminalSafe(f.androidReset), where))
+			} else {
+				differ("android-reset", f.androidReset, list(have)+" "+where)
+			}
+		}
 	}
 
 	if given["auth-header"] || given["auth-value"] || given["token-env"] {

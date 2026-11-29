@@ -52,7 +52,7 @@ const mcpRunPurpose = "mcp"
 const mcpStudioDefault = "127.0.0.1:0"
 
 // mcpSurfaceOrder is the order of the surfaces, which is also the order of their tools.
-var mcpSurfaceOrder = []string{"mobile", "web", "api", "journey"}
+var mcpSurfaceOrder = []string{"mobile", "web", "api", "journey", "workflow"}
 
 // mcpFlags are the flags of semar mcp. Every flag of every batch is defined here, so that a surface of a
 // later batch never edits this file.
@@ -94,8 +94,9 @@ func newMCPCommand(o options) *cobra.Command {
 	cmd.Flags().BoolVar(&f.allowUnsafe, "allow-unsafe-urls", false, "let mobile_open_url open custom schemes (also "+mobilemcp.UnsafeURLsEnv+"=1)")
 	cmd.Flags().StringVar(&f.studio, "studio", "", "also serve the studio, where a person can take over, at this address on this machine")
 	cmd.Flags().Lookup("studio").NoOptDefVal = mcpStudioDefault
-	cmd.Flags().StringVar(&f.surfaces, "surfaces", "", "the tool groups to serve, from mobile, web, api, journey, separated by commas (a repository serves every group its configuration can; otherwise mobile)")
+	cmd.Flags().StringVar(&f.surfaces, "surfaces", "", "the tool groups to serve, from mobile, web, api, journey, workflow, separated by commas (a repository serves every group its configuration can; otherwise mobile)")
 	cmd.Flags().BoolVar(&f.headed, "headed", false, "show the browser window of the web tools (--studio implies it)")
+	cmd.AddCommand(newMCPInstallCommand(o))
 	return cmd
 }
 
@@ -337,7 +338,7 @@ func runMCP(ctx context.Context, cmd *cobra.Command, o options, f mcpFlags) erro
 		Ctx: ctx, Opts: o, Dir: dir, RepoMode: repoMode, Stderr: errw, LookupEnv: o.LookupEnv,
 		AllowUnsafeURLs: f.allowUnsafe || mobilemcp.AllowUnsafeFromEnv(o.LookupEnv),
 		Headed:          f.headed || f.studioSet, StudioAddr: studioAddr, DeviceSerial: f.device,
-		Surfaces: surfaces, Secrets: secret.NewEnv(o.LookupEnv),
+		Surfaces: surfaces, Secrets: o.secrets(),
 	}
 	if err := w.bind(f, errw); err != nil {
 		return err
@@ -541,7 +542,7 @@ func (w *mcpWiring) bind(f mcpFlags, errw io.Writer) error {
 		}
 		w.Scrubber = mcpkit.NewScrubber(red)
 		for _, name := range w.Env.Android.SecretEnvNames() {
-			if v, ok := w.LookupEnv(name); ok {
+			if v, err := w.Secrets.Resolve(w.Ctx, "env:"+name); err == nil {
 				w.AddSecrets(v)
 			}
 		}
@@ -587,6 +588,12 @@ func (w *mcpWiring) modeLine(transport string) string {
 			groups = strings.Join(w.served, ",")
 		}
 		mode = fmt.Sprintf("repository mode (%s), tool groups %s", env, groups)
+	} else if !(len(w.served) == 1 && w.served[0] == "mobile") {
+		groups := "none"
+		if len(w.served) > 0 {
+			groups = strings.Join(w.served, ",")
+		}
+		mode = fmt.Sprintf("standalone mode, tool groups %s", groups)
 	}
 	if w.Guard.Observe {
 		mode += ", observing only: " + w.Guard.Reason
@@ -630,8 +637,15 @@ func chooseSurfaces(f mcpFlags, repoMode bool) ([]string, error) {
 		if !chosen[name] {
 			continue
 		}
-		if name != "mobile" && !repoMode {
-			return nil, fmt.Errorf("--surfaces %s needs a repository: the %s tools use the hosts, policy, and screens of .semar/semar.yaml, and there is none in %s. Without a repository only mobile is served", name, name, f.dir)
+		if name != "mobile" && name != "workflow" && !repoMode {
+			if chosen["workflow"] {
+				if !mcpRegistered(name) {
+					return nil, fmt.Errorf("--surfaces %s: the %s tools are not part of this build", name, name)
+				}
+				out = append(out, name)
+				continue
+			}
+			return nil, fmt.Errorf("--surfaces %s needs a repository: the %s tools use the hosts, policy, and screens of .semar/semar.yaml, and there is none in %s. Without a repository only mobile or workflow is served", name, name, f.dir)
 		}
 		if name != "mobile" && !mcpRegistered(name) {
 			return nil, fmt.Errorf("--surfaces %s: the %s tools are not part of this build", name, name)
@@ -756,6 +770,20 @@ func (d *mcpDevice) open(ctx context.Context, serial string) (mobilemcp.Device, 
 	w := d.w
 	env := w.Env.Android
 	lookup := w.LookupEnv
+	if secretNames := env.SecretEnvNames(); len(secretNames) > 0 && w.Secrets != nil {
+		inner := lookup
+		lookup = func(name string) (string, bool) {
+			if slices.Contains(secretNames, name) {
+				v, err := w.Secrets.Resolve(context.Background(), "env:"+name)
+				if err == nil {
+					w.AddSecrets(v)
+					return v, true
+				}
+				return "", false
+			}
+			return inner(name)
+		}
+	}
 	if serial != "" {
 		env.Device = serial
 		inner := lookup

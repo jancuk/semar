@@ -20,6 +20,7 @@ import (
 	"github.com/jancuk/semar/internal/engine/web"
 	"github.com/jancuk/semar/internal/flow"
 	"github.com/jancuk/semar/internal/journey"
+	"github.com/jancuk/semar/internal/secret"
 )
 
 // The state of one line of the check of a machine.
@@ -91,8 +92,12 @@ func (m *machineCheck) tokens(o options, cfg config.Config) {
 				continue
 			}
 			seen[env] = true
-			if v, set := o.LookupEnv(env); set && v != "" {
-				m.add(stateOK, "%s is set", env)
+			if _, src, set := secret.LookupWithKeychain(o.LookupEnv, o.Keychain, env); set {
+				if src == "keychain" {
+					m.add(stateOK, "%s is set (keychain)", env)
+				} else {
+					m.add(stateOK, "%s is set", env)
+				}
 				continue
 			}
 			m.add(stateMissing, "%s is not set: export it with the token of the account %q", env, name)
@@ -105,8 +110,12 @@ func (m *machineCheck) tokens(o options, cfg config.Config) {
 			continue
 		}
 		seen[env] = true
-		if v, set := o.LookupEnv(env); set && v != "" {
-			m.add(stateOK, "%s is set", env)
+		if _, src, set := secret.LookupWithKeychain(o.LookupEnv, o.Keychain, env); set {
+			if src == "keychain" {
+				m.add(stateOK, "%s is set (keychain)", env)
+			} else {
+				m.add(stateOK, "%s is set", env)
+			}
 			continue
 		}
 		m.add(stateMissing, "%s is not set: export it with the web password of the account %q", env, name)
@@ -120,8 +129,12 @@ func (m *machineCheck) flowSecrets(o options, dir string) {
 		if slices.ContainsFunc(m.items, func(it checkItem) bool { return strings.HasPrefix(it.text, env+" is ") }) {
 			continue
 		}
-		if v, set := o.LookupEnv(env); set && v != "" {
-			m.add(stateOK, "%s is set", env)
+		if _, src, set := secret.LookupWithKeychain(o.LookupEnv, o.Keychain, env); set {
+			if src == "keychain" {
+				m.add(stateOK, "%s is set (keychain)", env)
+			} else {
+				m.add(stateOK, "%s is set", env)
+			}
 			continue
 		}
 		m.add(stateMissing, "%s is not set: a flow types it as a secret, so export it before a run", env)
@@ -328,7 +341,7 @@ func (m *machineCheck) androidServer(ctx context.Context, o options, envName str
 		to  *string
 	}{{env.Android.ServerUser, &c.User}, {env.Android.ServerKey, &c.Key}} {
 		if name, ok := strings.CutPrefix(f.ref, "env:"); ok {
-			v, set := o.LookupEnv(name)
+			v, _, set := secret.LookupWithKeychain(o.LookupEnv, o.Keychain, name)
 			if !set || v == "" {
 				m.add(stateMissing, "%s: %s is not set: export it with the credential of the device server", envName, name)
 				return

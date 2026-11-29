@@ -9,7 +9,19 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/jancuk/semar/internal/keychain"
 )
+
+// NoKeychainEnv disables OS keychain fallback when set to "1" or "true".
+const NoKeychainEnv = "SEMAR_NO_KEYCHAIN"
+
+// MaxEnvNameLen is the longest environment variable name that fits under the "env." keychain prefix
+// within keychain.CheckName's 64-character limit.
+const MaxEnvNameLen = 60
+
+// KeychainKey returns the keychain entry name for an environment variable secret.
+func KeychainKey(envName string) string { return "env." + envName }
 
 var ErrUnsupported = errors.New("secret scheme is not supported yet")
 
@@ -19,9 +31,11 @@ type Resolver interface {
 	Loaded() []string
 }
 
-// Env resolves "env:NAME" references from a lookup function. It is safe for concurrent use.
+// Env resolves "env:NAME" references from a lookup function with an optional keychain fallback.
+// It is safe for concurrent use.
 type Env struct {
 	lookup func(string) (string, bool)
+	store  keychain.Store
 
 	mu     sync.Mutex
 	loaded []string
@@ -29,6 +43,44 @@ type Env struct {
 
 func NewEnv(lookup func(string) (string, bool)) *Env {
 	return &Env{lookup: lookup}
+}
+
+// NewEnvWithKeychain resolves "env:NAME" from lookup first, falling back to store under
+// "env."+NAME when lookup returns unset or empty and SEMAR_NO_KEYCHAIN is not enabled.
+func NewEnvWithKeychain(lookup func(string) (string, bool), store keychain.Store) *Env {
+	return &Env{lookup: lookup, store: store}
+}
+
+// KeychainDisabled reports whether SEMAR_NO_KEYCHAIN is set to "1" or "true".
+func KeychainDisabled(lookup func(string) (string, bool)) bool {
+	if lookup == nil {
+		return false
+	}
+	v, ok := lookup(NoKeychainEnv)
+	if !ok {
+		return false
+	}
+	v = strings.TrimSpace(v)
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+// LookupWithKeychain resolves an environment variable name from lookup first, then from store
+// under "env."+name unless SEMAR_NO_KEYCHAIN is enabled. source is "env" or "keychain" when ok is true.
+func LookupWithKeychain(lookup func(string) (string, bool), store keychain.Store, name string) (value, source string, ok bool) {
+	if name == "" {
+		return "", "", false
+	}
+	if lookup != nil {
+		if v, found := lookup(name); found && v != "" {
+			return v, "env", true
+		}
+	}
+	if store != nil && !KeychainDisabled(lookup) {
+		if v, err := store.Get(KeychainKey(name)); err == nil && v != "" {
+			return v, "keychain", true
+		}
+	}
+	return "", "", false
 }
 
 // Resolve's errors name the reference and never hold a value.
@@ -46,7 +98,7 @@ func (e *Env) Resolve(ctx context.Context, ref string) (string, error) {
 	if name == "" {
 		return "", fmt.Errorf("secret reference %s: the variable name is empty", ref)
 	}
-	v, found := e.lookup(name)
+	v, _, found := LookupWithKeychain(e.lookup, e.store, name)
 	if !found || v == "" {
 		return "", fmt.Errorf("secret reference %s: the variable is not set or is empty", ref)
 	}
